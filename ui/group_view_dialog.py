@@ -62,6 +62,10 @@ class GroupViewDialog(QDialog):
         self._images = images if images is not None else ImageLoader(self)
         self._refresh_state = (False, "")  # (refreshing, "done/total"), pushed by main
         self.refresh_button = None
+        # Products unticked in the left column are left off the graph. Stored as
+        # the *hidden* ids per group, so newly added products show by default.
+        self._hidden = self._load_hidden()
+        self._history = {}  # (product_id, timescale) -> points; cleared on rebuild
         # graph window; remembered between sessions and kept across rebuilds
         self._timescale = ui_state.value("group_view/timescale", DEFAULT_TIMESCALE)
         if self._timescale not in TIMESCALE_LABELS:
@@ -88,6 +92,7 @@ class GroupViewDialog(QDialog):
                 self._clear_layout(item.layout())
         self.refresh_button = None
 
+        self._history = {}  # data may have changed (e.g. a refresh landed)
         members = repo.group_members(self.group_id)
         # Cheapest first (products without a price sort to the bottom).
         members.sort(key=lambda m: (m.last_price is None, m.last_price or 0.0))
@@ -175,7 +180,7 @@ class GroupViewDialog(QDialog):
         table.verticalHeader().setDefaultSectionSize(THUMB_SIZE + 10)
         header = table.horizontalHeader()
         header.setSectionResizeMode(_COL_NAME, QHeaderView.ResizeMode.Stretch)
-        table.setColumnWidth(_COL_SWATCH, 20)
+        table.setColumnWidth(_COL_SWATCH, 34)
         table.setColumnWidth(_COL_LOGO, 76)
         table.setColumnWidth(_COL_IMAGE, THUMB_SIZE + 16)
         table.setColumnWidth(_COL_SITE, 110)
@@ -193,8 +198,14 @@ class GroupViewDialog(QDialog):
             table.insertRow(row)
             cheapest = product.id == self._cheapest_id
 
+            # Checkbox on the line's color: ticked = drawn on the graph.
             swatch = QTableWidgetItem()
             swatch.setBackground(QColor(self._colors[product.id]))  # matches graph line
+            swatch.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            swatch.setCheckState(Qt.CheckState.Unchecked if product.id in self._hidden
+                                 else Qt.CheckState.Checked)
+            swatch.setData(Qt.ItemDataRole.UserRole, product.id)
+            swatch.setToolTip("Show this product on the graph")
             table.setItem(row, _COL_SWATCH, swatch)
 
             logo = QLabel()
@@ -227,6 +238,7 @@ class GroupViewDialog(QDialog):
             low_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             table.setItem(row, _COL_LOW, low_item)
         ui_state.remember_header(table.horizontalHeader(), "group_view")  # column widths
+        table.itemChanged.connect(self._on_item_changed)  # after filling: user ticks only
         return table
 
     # --- Change period (shared with the main table and cart) ------------------
@@ -359,6 +371,14 @@ class GroupViewDialog(QDialog):
         self.timescale.currentTextChanged.connect(self._on_timescale_changed)
         controls.addWidget(self.timescale)
         controls.addStretch(1)
+        select_all = QPushButton("Select all")
+        select_all.setToolTip("Show every product on the graph")
+        select_all.clicked.connect(lambda: self._set_all_shown(True))
+        controls.addWidget(select_all)
+        select_none = QPushButton("Deselect all")
+        select_none.setToolTip("Hide every product from the graph")
+        select_none.clicked.connect(lambda: self._set_all_shown(False))
+        controls.addWidget(select_none)
         box.addLayout(controls)
         self._graph_box = box
         self._graph = self._build_graph()
@@ -368,10 +388,65 @@ class GroupViewDialog(QDialog):
     def _on_timescale_changed(self, label: str) -> None:
         self._timescale = label
         ui_state.set_value("group_view/timescale", label)
+        self._redraw_graph()
+
+    def _redraw_graph(self) -> None:
         old = self._graph
         self._graph = self._build_graph()
         self._graph_box.replaceWidget(old, self._graph)
         old.deleteLater()
+
+    # --- which products are on the graph (saved per group) -------------------
+
+    def _hidden_key(self) -> str:
+        return f"group_view/hidden/{self.group_id}"
+
+    def _load_hidden(self) -> set:
+        raw = ui_state.value(self._hidden_key(), "") or ""
+        if isinstance(raw, (list, tuple)):  # QSettings may hand back a list
+            raw = ",".join(str(x) for x in raw)
+        return {int(x) for x in str(raw).split(",") if x.strip().isdigit()}
+
+    def _save_hidden(self) -> None:
+        member_ids = {m.id for m in self.members}
+        self._hidden &= member_ids  # forget products no longer in the group
+        ui_state.set_value(self._hidden_key(), ",".join(str(i) for i in sorted(self._hidden)))
+
+    def _on_item_changed(self, item) -> None:
+        if item.column() != _COL_SWATCH:
+            return
+        product_id = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == Qt.CheckState.Checked:
+            self._hidden.discard(product_id)
+        else:
+            self._hidden.add(product_id)
+        self._save_hidden()
+        self._redraw_graph()
+
+    def _set_all_shown(self, shown: bool) -> None:
+        self._hidden = set() if shown else {m.id for m in self.members}
+        state = Qt.CheckState.Checked if shown else Qt.CheckState.Unchecked
+        self.table.blockSignals(True)  # one redraw, not one per row
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, _COL_SWATCH)
+            if item is not None:
+                item.setCheckState(state)
+        self.table.blockSignals(False)
+        self.table.viewport().update()
+        self._save_hidden()
+        self._redraw_graph()
+
+    def _points(self, product_id, since):
+        """A product's (timestamp, price) points for the current timescale,
+        cached so ticking boxes redraws without re-querying."""
+        key = (product_id, self._timescale)
+        if key not in self._history:
+            self._history[key] = [
+                (h.captured_at.replace(tzinfo=timezone.utc).timestamp(), h.price)
+                for h in repo.get_price_history(product_id, since=since)
+                if h.price is not None
+            ]
+        return self._history[key]
 
     def _build_graph(self):
         axis = pg.DateAxisItem(orientation="bottom")
@@ -380,12 +455,17 @@ class GroupViewDialog(QDialog):
         plot.setLabel("left", "Price", color=t["subtext"])
         plot.addLegend(offset=(10, 10), labelTextColor=t["text"])
 
+        shown = [m for m in self.members if m.id not in self._hidden]
+        if not shown:
+            empty = QLabel("No products selected — tick a product (or Select all) "
+                           "to show it on the graph.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            return empty
+
         plotted = False
         since = since_for(self._timescale)
-        for product in self.members:
-            points = [(h.captured_at.replace(tzinfo=timezone.utc).timestamp(), h.price)
-                      for h in repo.get_price_history(product.id, since=since)
-                      if h.price is not None]
+        for product in shown:
+            points = self._points(product.id, since)
             if not points:
                 continue
             xs = [t for t, _ in points]

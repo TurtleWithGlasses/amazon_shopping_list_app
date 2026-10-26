@@ -594,6 +594,14 @@ closing the notifications window reload it. Header state key → `header_state_v
   a newly added product goes straight into the chosen group. Items refresh when
   it opens, the choice is remembered, and a deleted group falls back to "No list".
 
+**v0.21.6:** the group view's color-swatch column is now a **checkbox** per
+product: unticked products are left off the combined graph; **Select all** /
+**Deselect all** sit next to Timescale. The selection is saved per group
+(`group_view/hidden/<group id>`, stored as the *hidden* ids so newly added
+products show by default). Loaded history is cached per timescale while the
+window is open, so toggling redraws without re-querying; a rebuild (refresh /
+edit / move) clears the cache.
+
 ---
 
 ## Upcoming
