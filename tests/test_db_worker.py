@@ -154,3 +154,30 @@ def test_flush_gives_up_after_its_timeout(db):
     release = hold(db)
     assert not db.flush(timeout=0.05)
     release.set()
+
+
+def test_detach_returns_at_once_and_writes_still_finish(db):
+    ran, callbacks = [], []
+    release = hold(db)
+    db.run(lambda: ran.append("write"), callbacks.append, key="k")
+    db.run(lambda: ran.append("load"), callbacks.append, background=True)
+    started = time.monotonic()
+    db.detach()
+    assert time.monotonic() - started < 0.5 and not db.is_pending("k")
+    after = []
+    db.run(lambda: ran.append("later"), after.append, key="k")
+    release.set()
+    wait_for(lambda: after)
+    assert ran == ["write", "later"] and not callbacks
+
+
+def test_detach_drops_writes_that_are_too_late(db):
+    ran, after = [], []
+    release = hold(db)
+    db.run(lambda: ran.append("write"))
+    db.detach(timeout=0.05)
+    db.run(lambda: ran.append("later"), after.append)
+    time.sleep(0.1)
+    release.set()
+    wait_for(lambda: after)
+    assert ran == ["later"]

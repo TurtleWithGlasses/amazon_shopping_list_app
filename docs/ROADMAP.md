@@ -669,6 +669,15 @@ edit / move) clears the cache.
   sign-in, so the next launch signed the user in again.
 - Saves still pending at Log out are finished first (`db.flush`, up to 15 s), as before.
 
+**v0.21.14:** Log out no longer waits for pending saves.
+- The sign-in window opens at once. `db.detach()` lets the queued writes finish on the
+  `db` thread, still as the old user; the sign-out and any new sign-in run after them.
+  Writes not started within 15 s are dropped, as before.
+- Closing the sign-in window meanwhile still waits (up to 15 s) for those saves.
+- Log out stops a running refresh and the old window's timers, so nothing is saved
+  after the sign-out.
+- Quitting still waits for pending saves, with no window open.
+
 ---
 
 ## Upcoming

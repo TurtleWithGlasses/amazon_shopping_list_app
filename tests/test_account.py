@@ -392,34 +392,42 @@ def test_closing_stops_the_retries(auto, saved, monkeypatch):
 
 
 @pytest.mark.parametrize("error", [None, ConnectionError("no network")])
-def test_sign_out_in_background_then_sign_in(login, server, saved, monkeypatch, error):
+def test_log_out_saves_then_signs_out_then_signs_in(login, server, saved, monkeypatch, error):
     import main
-    failures = []
+    release, order, failures, callbacks = threading.Event(), [], [], []
     db.failed.connect(lambda *a: failures.append(a))
-    release = threading.Event()
-    order = []
 
-    def sign_out():
-        order.append("out")
-        assert release.wait(5)
-        auth.forget_user()  # what the real one does last
-        if error:
-            raise error
+    def step(name, user=None):
+        order.append((name, auth.current_email()))
+        if name == "out":
+            auth._current_user = None  # the real one does this last, also on an error
+            if error:
+                raise error
+        if user:
+            auth._current_user = SimpleNamespace(email=user)
 
-    def sign_in(email, password):
-        order.append("in")
-        auth._current_user = SimpleNamespace(email=email)
-
-    monkeypatch.setattr(auth, "sign_out", sign_out)
-    monkeypatch.setattr(auth, "sign_in", sign_in)
+    monkeypatch.setattr(auth, "sign_out", lambda: step("out"))
+    monkeypatch.setattr(auth, "sign_in", lambda email, password: step("in", email))
     monkeypatch.setattr(auth, "_current_user", SimpleNamespace(email="old@example.com"))
-    main._sign_out()
-    assert not auth.is_logged_in() and saved == ["cleared"]  # without waiting
+    db.run(lambda: release.wait(5))
+    db.run(lambda: step("save"), callbacks.append, what="save")
+    started = time.monotonic()
+    main._log_out()
+    assert time.monotonic() - started < 0.5 and saved == ["cleared"]
     login.login_button.click()
-    wait_for(lambda: order)
     QTest.qWait(50)
-    assert order == ["out"] and login.isVisible()
+    assert order == [] and login.isVisible()
     release.set()
     wait_for(lambda: not login.isVisible())
-    assert order == ["out", "in"] and auth.current_email() == "a@example.com"
-    assert not failures
+    assert order == [("save", "old@example.com"), ("out", "old@example.com"), ("in", None)]
+    assert auth.current_email() == "a@example.com"
+    assert not failures and not callbacks
+
+
+def test_saved_sign_in_is_not_used_after_log_out(app, saved, monkeypatch):
+    """Even if a pending job stored the token again just after Log out."""
+    import main
+    monkeypatch.setattr(session_store, "load_refresh_token", lambda: "old")
+    monkeypatch.setattr(LoginDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
+    monkeypatch.setattr(LoginDialog, "exec_saved", lambda self, token: pytest.fail("used"))
+    assert not main._ensure_logged_in(use_saved=False)

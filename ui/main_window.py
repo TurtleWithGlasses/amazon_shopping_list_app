@@ -2221,6 +2221,10 @@ class MainWindow(QMainWindow):
         # Close the window for real so main.py can return to the login screen.
         self.logout_requested = True
         self._really_quit = True
+        # Nothing new may be saved from here on: the next user could be signed in.
+        self._refresh_timer.stop()
+        self._snapshot_timer.stop()
+        self._stop_refresh()
         self._save_layout()
         if self.tray_icon is not None:
             self.tray_icon.hide()

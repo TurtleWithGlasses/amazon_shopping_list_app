@@ -131,3 +131,16 @@ def test_failed_save_is_announced_and_undone_on_screen(window, monkeypatch):
     assert "Couldn't save the new order" in window._db_error_box.text()
     assert names(window) == ["P0", "P1", "P2", "P3"]
     window._db_error_box.close()
+
+
+def test_log_out_stops_refreshes_and_timers(window, monkeypatch):
+    from ui import main_window
+    monkeypatch.setattr(main_window.QMessageBox, "question",
+                        lambda *a: main_window.QMessageBox.StandardButton.Yes)
+    window._refresh_timer.start(100000)
+    gen, pid = window._refresh_gen, window._last_products[0].id
+    window._single_active.add(pid)
+    window._logout()
+    assert window.logout_requested and not window.isVisible()
+    assert not window._refresh_timer.isActive() and not window._snapshot_timer.isActive()
+    assert window._refresh_gen > gen and not window._is_refreshing()

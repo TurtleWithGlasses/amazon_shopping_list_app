@@ -13,6 +13,7 @@ Rules for callers:
 - Put writes that belong together in one `fn`.
 """
 import threading
+import time
 from collections import deque
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
@@ -30,6 +31,7 @@ class _Job:
         self.key, self.what, self.owner = key, what, owner
         self.background, self.epoch = background, epoch
         self.cancelled = False
+        self.expires = None     # time.monotonic() after which it is no longer started
 
     def release(self) -> None:
         """Drop references on the GUI thread: a callback can hold the last reference
@@ -99,6 +101,20 @@ class DbWorker(QObject):
         self._latest.clear()
         return idle
 
+    def detach(self, timeout: float = 15.0) -> None:
+        """Like flush(), without waiting: the queued writes finish in the background
+        and jobs submitted later run after them. Writes that haven't started when the
+        time runs out are dropped, so a dead connection can't hold up the rest."""
+        expires = time.monotonic() + timeout
+        with self._cond:
+            for job in [*self._background, *self._running]:
+                job.cancelled = job.cancelled or job.background
+            self._background.clear()
+            for job in self._queue:
+                job.expires = expires
+            self._epoch += 1
+        self._latest.clear()
+
     @Slot(object, object, object)
     def _deliver(self, job, result, exc) -> None:
         done, error, what, owner = job.done, job.error, job.what, job.owner
@@ -135,6 +151,8 @@ class DbWorker(QObject):
     def _execute(self, job) -> None:
         result = exc = None
         try:
+            if job.expires is not None and time.monotonic() > job.expires:
+                raise JobCancelled()
             result = job.fn()
         except BaseException as error:  # incl. JobCancelled; the thread must survive
             exc = error

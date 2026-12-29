@@ -15,30 +15,34 @@ from ui.main_window import MainWindow
 from ui.theme import DEFAULT_THEME, apply_theme
 
 
-def _ensure_logged_in(guard=None) -> bool:
+def _ensure_logged_in(guard=None, use_saved=True) -> bool:
     """Log in via a saved session or the login dialog. False if the user cancels."""
-    from core.cloud import auth, session_store
+    from core.cloud import session_store
     from ui.login_dialog import LoginDialog
 
-    if auth.is_logged_in():
-        return True
     dialog = LoginDialog()
     if guard is not None:
         guard.bind_window(dialog)  # a repeat launch should raise the sign-in window
-    token = session_store.load_refresh_token()
+    token = session_store.load_refresh_token() if use_saved else None
     result = dialog.exec_saved(token) if token else dialog.exec()
     return result == QDialog.DialogCode.Accepted
 
 
-def _sign_out() -> None:
-    """Forget the user here at once and tell the server in the background. A new
-    sign-in uses the same thread, so it can't overtake the sign-out."""
+def _log_out() -> None:
+    """Forget the saved sign-in at once; finish pending saves (still as this user) and
+    then sign out in the background. A new sign-in uses the same thread, so it can't
+    overtake either."""
     from core.cloud import auth, session_store
 
-    auth.forget_user()
+    db.detach()
     session_store.clear_session()
+
+    def sign_out():
+        session_store.clear_session()  # a pending job may just have stored it again
+        auth.sign_out()
+
     # No connection: this computer is signed out all the same.
-    db.run(auth.sign_out, error=lambda exc: None)
+    db.run(sign_out, error=lambda exc: None)
 
 
 def _run_cloud(app: QApplication, guard=None) -> None:
@@ -46,9 +50,12 @@ def _run_cloud(app: QApplication, guard=None) -> None:
     from core import datastore
     from core.cloud import repository as cloud_repo
 
+    logged_out = False
     while True:
-        if not _ensure_logged_in(guard):
-            db.flush(5)  # let a registration or password reset still in flight finish
+        if not _ensure_logged_in(guard, use_saved=not logged_out):
+            # Let a registration or password reset still in flight finish, or the
+            # saves that were pending at Log out.
+            db.flush(15 if logged_out else 5)
             return  # cancelled → exit app
         datastore.set_backend(cloud_repo)
         window = MainWindow()
@@ -56,12 +63,12 @@ def _run_cloud(app: QApplication, guard=None) -> None:
             guard.bind_window(window)  # a repeat launch should raise this window
         window.show()
         app.exec()
-        db.flush()  # finish pending saves while still signed in
         web.flush(0)  # nothing to save there: just forget the results
-        if getattr(window, "logout_requested", False):
-            _sign_out()
-            continue  # require sign-in again
-        return  # normal quit
+        logged_out = getattr(window, "logout_requested", False)
+        if not logged_out:
+            db.flush()  # normal quit: finish pending saves first
+            return
+        _log_out()  # and require sign-in again
 
 
 def _set_windows_app_id() -> None:
