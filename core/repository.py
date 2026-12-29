@@ -12,6 +12,7 @@ from sqlalchemy import delete, func, select
 from .currency import normalize_currency
 from .db import session_scope
 from .models import CartItem, Group, GroupMember, PriceHistory, Product, utcnow
+from .naming import name_sort_key
 
 
 def _retailer_from_url(url: str) -> str:
@@ -170,8 +171,10 @@ def apply_scrape_result(
     currency: Optional[str] = None,
     stock: Optional[str] = None,
     image_url: Optional[str] = None,
+    current: Optional[Product] = None,
 ) -> Optional[Product]:
     """Update a product's latest values and compute price/stock change flags.
+    `current` only matters to the cloud backend, where it saves a request.
 
     Called by the 5-minute refresh. Does NOT write price history — that's the
     separate hourly snapshot (record_price_snapshot).
@@ -238,6 +241,13 @@ def record_price_snapshot(
         session.add(entry)
         session.flush()
         return entry
+
+
+def record_price_snapshots(products) -> None:
+    """One history point per product (its latest price / stock), in one transaction."""
+    with session_scope() as session:
+        session.add_all(PriceHistory(product_id=p.id, price=p.last_price, stock=p.last_stock)
+                        for p in products)
 
 
 def get_price_history(
@@ -325,11 +335,12 @@ def create_group(name: str, user_id: Optional[int] = None) -> Group:
 
 
 def list_groups(user_id: Optional[int] = None) -> List[Group]:
+    """All groups with their member counts, in alphabetical order."""
     with session_scope() as session:
-        stmt = select(Group).order_by(Group.created_at)
+        stmt = select(Group)
         if user_id is not None:
             stmt = stmt.where(Group.user_id == user_id)
-        groups = list(session.scalars(stmt))
+        groups = sorted(session.scalars(stmt), key=lambda g: name_sort_key(g.name))
         for group in groups:
             group.member_count = session.scalar(
                 select(func.count()).select_from(GroupMember)
@@ -405,19 +416,19 @@ def groups_for_product(product_id: int) -> List[Group]:
         return list(session.scalars(stmt))
 
 
-def group_names_by_product() -> dict:
-    """{product_id: [group name, …]} for every product in at least one group,
-    in group creation order. One query — feeds the main table's List column."""
+def group_memberships() -> tuple:
+    """([(group id, name), …], {product_id: [group id, …]}), both in alphabetical
+    order of the group names. Feeds the List column and the group menus."""
     with session_scope() as session:
-        stmt = (
-            select(GroupMember.product_id, Group.name)
-            .join(Group, Group.id == GroupMember.group_id)
-            .order_by(Group.created_at, Group.id)
-        )
+        groups = sorted(((gid, name) for gid, name in session.execute(select(Group.id, Group.name))),
+                        key=lambda g: name_sort_key(g[1]))
+        order = {gid: i for i, (gid, _name) in enumerate(groups)}
+        pairs = session.execute(select(GroupMember.product_id, GroupMember.group_id)).all()
         result: dict = {}
-        for product_id, name in session.execute(stmt):
-            result.setdefault(product_id, []).append(name)
-        return result
+        for product_id, group_id in sorted((p for p in pairs if p[1] in order),
+                                           key=lambda p: order[p[1]]):
+            result.setdefault(product_id, []).append(group_id)
+        return groups, result
 
 
 # --- shopping cart (Phase 38) ---------------------------------------------
@@ -485,6 +496,13 @@ def cart_product_ids() -> set:
             .where(Product.deleted_at.is_(None))
         )
         return set(session.scalars(stmt))
+
+
+def is_in_cart(product_id: int) -> bool:
+    with session_scope() as session:
+        return session.scalar(
+            select(CartItem.id).where(CartItem.product_id == product_id)
+        ) is not None
 
 
 def cart_count() -> int:

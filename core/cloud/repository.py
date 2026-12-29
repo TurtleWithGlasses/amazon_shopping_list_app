@@ -8,6 +8,7 @@ Returns lightweight dataclasses with the same attribute names the UI expects.
 """
 import functools
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -16,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..currency import normalize_currency
+from ..naming import name_sort_key
 from .auth import current_user_id
 from .client import get_client
 
@@ -240,9 +242,20 @@ def list_products(user_id=None) -> List[CloudProduct]:
 
 @_resilient
 def reorder_products(ordered_ids: List[int]) -> None:
+    """Persist a new manual order, writing only the rows whose position changes.
+    The products keep sharing the position values they already have, so swapping
+    two neighbors is two updates however long the list is."""
     client = get_client()
-    for index, product_id in enumerate(ordered_ids):
-        client.table("products").update({"position": index}).eq("id", product_id).execute()
+    rows = client.table("products").select("id,position").is_(
+        "deleted_at", "null"
+    ).execute().data
+    current = {r["id"]: r["position"] for r in rows}
+    slots = sorted({current[pid] for pid in ordered_ids if pid in current})
+    if len(slots) != len(ordered_ids):  # shared or unknown positions: renumber
+        slots = range(len(ordered_ids))
+    for position, product_id in zip(slots, ordered_ids):
+        if current.get(product_id) != position:
+            client.table("products").update({"position": position}).eq("id", product_id).execute()
 
 
 @_resilient
@@ -286,15 +299,18 @@ def delete_product(product_id) -> bool:
 
 @_resilient
 def apply_scrape_result(product_id, name=None, price=None, currency=None,
-                        stock=None, image_url=None) -> Optional[CloudProduct]:
+                        stock=None, image_url=None, current=None) -> Optional[CloudProduct]:
+    """`current` is the product as just read by the caller; saves reading it again."""
     client = get_client()
-    rows = client.table("products").select("*").eq("id", product_id).limit(1).execute().data
-    if not rows:
-        return None
-    row = rows[0]
+    if current is None:
+        current = get_product(product_id)
+        if current is None:
+            return None
 
-    price_changed = price is not None and row.get("last_price") is not None and price != row["last_price"]
-    stock_changed = stock is not None and row.get("last_stock") is not None and stock != row["last_stock"]
+    price_changed = (price is not None and current.last_price is not None
+                     and price != current.last_price)
+    stock_changed = (stock is not None and current.last_stock is not None
+                     and stock != current.last_stock)
 
     updates = {
         "price_changed": price_changed,
@@ -302,9 +318,9 @@ def apply_scrape_result(product_id, name=None, price=None, currency=None,
         "last_checked": _now_iso(),
     }
     if price_changed:
-        updates["prev_price"] = row.get("last_price")
+        updates["prev_price"] = current.last_price
     if stock_changed:
-        updates["prev_stock"] = row.get("last_stock")
+        updates["prev_stock"] = current.last_stock
     if name:
         updates["name"] = name
     if currency is not None:
@@ -336,6 +352,19 @@ def record_price_snapshot(product_id, price=None, stock=None) -> Optional[CloudH
         {"product_id": product_id, "price": price, "stock": stock}
     ).execute().data
     return _to_history(rows[0]) if rows else None
+
+
+def record_price_snapshots(products) -> None:
+    """One history point per product (its latest price / stock), sent in bulk."""
+    rows = [{"product_id": p.id, "price": p.last_price, "stock": p.last_stock}
+            for p in products]
+    for start in range(0, len(rows), 500):
+        _insert_history(rows[start:start + 500])
+
+
+@_resilient  # per chunk, so a retry never re-inserts the chunks already saved
+def _insert_history(rows) -> None:
+    get_client().table("price_history").insert(rows).execute()
 
 
 @_resilient
@@ -466,17 +495,11 @@ def create_group(name, user_id=None) -> CloudGroup:
     return CloudGroup(id=row["id"], name=row["name"], member_count=0)
 
 
-@_resilient
 def list_groups(user_id=None) -> List[CloudGroup]:
-    client = get_client()
-    rows = client.table("groups").select("*").order("created_at").execute().data
-    groups = []
-    for r in rows:
-        count = client.table("group_members").select("id", count="exact").eq(
-            "group_id", r["id"]
-        ).execute().count or 0
-        groups.append(CloudGroup(id=r["id"], name=r["name"], member_count=count))
-    return groups
+    """All groups with their member counts, in alphabetical order."""
+    groups, members = group_memberships()
+    counts = Counter(gid for group_ids in members.values() for gid in group_ids)
+    return [CloudGroup(id=gid, name=name, member_count=counts[gid]) for gid, name in groups]
 
 
 @_resilient
@@ -541,14 +564,14 @@ def groups_for_product(product_id) -> List[CloudGroup]:
 
 
 @_resilient
-def group_names_by_product() -> dict:
-    """{product_id: [group name, …]} for every product in at least one group,
-    in group creation order. Two requests (groups + memberships; RLS scopes
-    both to the user) — feeds the main table's List column."""
+def group_memberships() -> tuple:
+    """([(group id, name), …], {product_id: [group id, …]}), both in alphabetical
+    order of the group names. Two requests (groups + memberships; RLS scopes both
+    to the user), however many groups there are."""
     client = get_client()
-    groups = client.table("groups").select("id,name").order("created_at").execute().data or []
-    order = {g["id"]: i for i, g in enumerate(groups)}
-    names = {g["id"]: g["name"] for g in groups}
+    rows = client.table("groups").select("id,name").execute().data or []
+    groups = sorted(((r["id"], r["name"]) for r in rows), key=lambda g: name_sort_key(g[1]))
+    order = {gid: i for i, (gid, _name) in enumerate(groups)}
     pairs = []
     size, start = 1000, 0
     while True:
@@ -558,12 +581,11 @@ def group_names_by_product() -> dict:
         if len(rows) < size:
             break
         start += size
-    pairs.sort(key=lambda r: order.get(r["group_id"], len(order)))
     result: dict = {}
-    for r in pairs:
-        if r["group_id"] in names:
-            result.setdefault(r["product_id"], []).append(names[r["group_id"]])
-    return result
+    for r in sorted((r for r in pairs if r["group_id"] in order),
+                    key=lambda r: order[r["group_id"]]):
+        result.setdefault(r["product_id"], []).append(r["group_id"])
+    return groups, result
 
 
 # --- shopping cart (Phase 38) ---------------------------------------------
@@ -635,6 +657,13 @@ def cart_product_ids() -> set:
     active = (client.table("products").select("id").in_("id", ids)
               .is_("deleted_at", "null").execute().data)
     return {r["id"] for r in active}
+
+
+@_resilient
+def is_in_cart(product_id) -> bool:
+    return bool(get_client().table("cart_items").select("id").eq(
+        "product_id", product_id
+    ).limit(1).execute().data)
 
 
 @_resilient

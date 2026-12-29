@@ -602,6 +602,32 @@ products show by default). Loaded history is cached per timescale while the
 window is open, so toggling redraws without re-querying; a rebuild (refresh /
 edit / move) clears the cache.
 
+**v0.21.7:**
+- **Column filters.** The List, Change, Trend and Status headers have a funnel
+  button that opens an Excel-style checklist
+  ([ui/column_filter.py](../ui/column_filter.py)): Select all, Apply, Clear filter.
+  Filters on several columns combine; a filled funnel marks a filtered column and
+  the status bar shows "Showing x of y". A product in several lists matches if any
+  is ticked. Filters are not saved between sessions. Refresh All still covers every
+  product, and ▲ / ▼ step over hidden rows.
+- **Groups in alphabetical order** everywhere (right-click menus, Manage groups,
+  Groups menu, List dropdown and column). Both repositories sort with
+  `name_sort_key` ([core/naming.py](../core/naming.py)), so Ç sits next to C.
+- **List dropdown resets to "No list"** after a product is added, and is no longer
+  remembered between sessions. If the add fails the choice stays, for a retry.
+
+**v0.21.8:** fewer Supabase requests and far less memory; nothing looks different.
+- **Requests.** The hourly snapshot is one bulk insert (`record_price_snapshots`).
+  ▲ / ▼ write only the positions that change (two for a swap; the first move after
+  sorting still rewrites the list). Refreshing one product reloads only its own
+  history for the Trend column, and each scrape saves with one read fewer.
+  `group_memberships()` loads all groups and members in two requests; the List
+  column, List dropdown and right-click menu share it, and `list_groups()` counts
+  from it instead of asking per group.
+- **Memory.** `ImageLoader` keeps only scaled thumbnails, not the full-size photos.
+- *Still open:* most database calls run on the GUI thread, so they block the window
+  while they wait.
+
 ---
 
 ## Upcoming

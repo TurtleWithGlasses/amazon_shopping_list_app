@@ -51,26 +51,28 @@ class _DownloadTask(QRunnable):
 
 
 class ImageLoader(QObject):
-    """Owned by the main window (GUI thread)."""
+    """Owned by the main window (GUI thread). Only the scaled-down thumbnails stay
+    in memory: a store photo can take tens of MB decoded, a thumbnail about 12 KB.
+    The originals stay on disk."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pool = QThreadPool.globalInstance()
-        self._pixmaps = {}     # url -> QPixmap
+        self._thumbs = {}      # (url, size) -> scaled QPixmap
         self._pending = {}     # url -> list of (label, size)
 
     def load(self, url, label, size: int) -> None:
         if not url:
             return
-        if url in self._pixmaps:
-            self._apply(label, self._pixmaps[url], size)
+        thumb = self._thumbs.get((url, size))
+        if thumb is not None:
+            self._apply(label, thumb)
             return
         path = _cache_path(url)
         if path.exists():
             pixmap = QPixmap(str(path))
             if not pixmap.isNull():
-                self._pixmaps[url] = pixmap
-                self._apply(label, pixmap, size)
+                self._apply(label, self._make_thumb(url, pixmap, size))
                 return
         self._pending.setdefault(url, []).append((label, size))
         if len(self._pending[url]) == 1:  # only the first request starts a download
@@ -82,20 +84,24 @@ class ImageLoader(QObject):
         pixmap = QPixmap()
         if content:
             pixmap.loadFromData(content)
-        if not pixmap.isNull():
-            self._pixmaps[url] = pixmap
         for label, size in self._pending.pop(url, []):
             if not pixmap.isNull():
-                self._apply(label, pixmap, size)
+                self._apply(label, self._thumbs.get((url, size))
+                            or self._make_thumb(url, pixmap, size))
+
+    def _make_thumb(self, url, pixmap: QPixmap, size: int) -> QPixmap:
+        thumb = pixmap.scaled(
+            size, size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._thumbs[(url, size)] = thumb
+        return thumb
 
     @staticmethod
-    def _apply(label, pixmap: QPixmap, size: int) -> None:
+    def _apply(label, thumb: QPixmap) -> None:
         try:
-            label.setPixmap(pixmap.scaled(
-                size, size,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            ))
+            label.setPixmap(thumb)
         except RuntimeError:
             pass  # the row (and its label) was rebuilt before the image arrived
 

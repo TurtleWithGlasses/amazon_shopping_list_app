@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from core import datastore as repo
 from core.cloud import auth, session_store
+from core.naming import name_sort_key
 from core.paths import notifications_path
 from core.scraping.registry import get_adapter
 from core.version import GITHUB_REPO, __version__
@@ -61,6 +62,7 @@ from ui.change_cell import (
     set_period,
 )
 from ui.changes_dialog import StartupChangesDialog
+from ui.column_filter import FilterHeader, FilterPopup
 from ui.edit_dialog import EditProductDialog
 from ui.graph_dialog import GraphDialog
 from ui.icons import app_icon
@@ -88,6 +90,22 @@ _TREND_STYLES = {
     "stable": ("→", QColor("#888888"), "Stable"),
     "unknown": ("", None, ""),
 }
+
+# Filterable columns → their fixed options (key, label). The List column's
+# options are the group names in use, built when its filter opens.
+_NO_LIST = None  # List filter key: products in no group
+_FILTER_OPTIONS = {
+    COL_CHANGE: (("down", "▼ Price fell"), ("up", "▲ Price rose"),
+                 ("flat", "No change (0.0%)"), ("none", "No data (—)")),
+    COL_TREND: (("falling", "▼ Falling"), ("rising", "▲ Rising"),
+                ("stable", "→ Stable"), ("unknown", "No data")),
+    COL_STATUS: (("ok", "✓ Updated"), ("error", "✗ Refresh failed"),
+                 ("idle", "Not checked yet")),
+}
+_FILTER_COLUMNS = (COL_LIST, *_FILTER_OPTIONS)
+# Narrowest widths that fit title + funnel + sort arrow; older saved widths may
+# predate the funnel buttons.
+_FILTER_MIN_WIDTHS = {COL_LIST: 90, COL_CHANGE: 140, COL_TREND: 90, COL_STATUS: 90}
 _ROW_NUM_COLOR = QColor("#888888")  # muted index numbers, readable on light/dark
 
 # Per-row fetch status (glyph, color, tooltip default) keyed by state name.
@@ -152,8 +170,11 @@ class MainWindow(QMainWindow):
         self._row_for_product = {}     # product id -> table row index
         self._single_active = set()    # ids with a single-row refresh in flight
         self._trend_cache = {}         # product id -> (state, pct) over the window
+        self._groups = []              # [(group id, name)], alphabetical
+        self._group_ids = {}           # product id -> [group ids]
         self._group_names = {}         # product id -> [group names] (List column)
         self._loaded = False           # startup data in? (actions wait until then)
+        self._filters = {}             # column -> allowed option keys (absent = no filter)
         self._last_products = []       # the list the table was last built from
         self._load_task = None
         self._load_retry_ms = 3000
@@ -260,11 +281,13 @@ class MainWindow(QMainWindow):
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Paste an Amazon product URL…")
         self.url_input.returnPressed.connect(self._add_product)
-        # Which group (list) a newly added product goes into; remembered.
+        # Which group (list) a newly added product goes into; goes back
+        # to "No list" after each add.
         self.list_combo = _ListCombo(self._reload_list_combo)
         self.list_combo.setToolTip("Add the new product to this list (group)")
         self.list_combo.setMinimumContentsLength(12)
         self.list_combo.addItem("No list", None)
+        self._list_choice = None  # last real choice, restored if "New list…" is cancelled
         self.list_combo.activated.connect(self._on_list_chosen)
         self.add_button = QPushButton("Add Product")
         self.add_button.setObjectName("primary")  # M3 filled primary button
@@ -303,15 +326,18 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
 
-        header = self.table.horizontalHeader()
+        header = FilterHeader(_FILTER_COLUMNS, self.table)
+        header.setHighlightSections(True)  # QTableWidget's default header does this
+        header.filterClicked.connect(self._show_filter)
+        self.table.setHorizontalHeader(header)
         header.setStretchLastSection(False)
         # All columns user-resizable; saved widths are restored in _restore_layout.
         for col in range(COLUMN_COUNT):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
         for col, width in (
             (COL_NUM, 38), (COL_MOVE, 84), (COL_LOGO, 84), (COL_IMAGE, 74),
-            (COL_NAME, 320), (COL_LIST, 140), (COL_PRICE, 110), (COL_CHANGE, 110), (COL_TREND, 64), (COL_STOCK, 150),
-            (COL_CHECKED, 140), (COL_STATUS, 64), (COL_ACTIONS, 340),
+            (COL_NAME, 320), (COL_LIST, 140), (COL_PRICE, 110), (COL_CHANGE, 140), (COL_TREND, 90), (COL_STOCK, 150),
+            (COL_CHECKED, 140), (COL_STATUS, 90), (COL_ACTIONS, 340),
         ):
             self.table.setColumnWidth(col, width)
         header.setSectionsClickable(True)
@@ -355,6 +381,15 @@ class MainWindow(QMainWindow):
             return  # leave the previous cache; trends just won't update this time
         self._trend_cache = {pid: price_trend(points) for pid, points in history.items()}
 
+    def _recompute_trend(self, product_id, days: int = 7) -> None:
+        """Same, for one product: loads only that product's history."""
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        try:
+            points = repo.get_price_history(product_id, since)
+        except Exception:
+            return
+        self._trend_cache[product_id] = price_trend((p.captured_at, p.price) for p in points)
+
     def _recompute_period_prices(self) -> None:
         """Fetch every product's price 1W / 1M / 3M / 6M / 1Y ago in one batched
         query and cache it for the Change column — so switching the period,
@@ -377,10 +412,11 @@ class MainWindow(QMainWindow):
         # scrollbar to the top, which yanks the view up after Add/refresh/move.
         scroll = self.table.verticalScrollBar().value()
         if products is None:
-            self._load_group_names()  # before sorting: the List column can be the sort key
+            self._load_groups()  # before sorting: the List column can be the sort key
             products = repo.list_products()
         self._last_products = products
-        products = self._sort_products(products)
+        total = len(products)
+        products = [p for p in self._sort_products(products) if self._passes_filters(p)]
         self.table.setRowCount(0)
         self._status_cells = {}
         self._row_refresh_buttons = {}
@@ -391,7 +427,10 @@ class MainWindow(QMainWindow):
         # finishes its layout, so the offset sticks even if the range updated late.
         self.table.verticalScrollBar().setValue(scroll)
         QTimer.singleShot(0, lambda: self.table.verticalScrollBar().setValue(scroll))
-        self.statusBar().showMessage(f"{len(products)} product(s) tracked")
+        self.statusBar().showMessage(
+            f"Showing {len(products)} of {total} product(s) — filtered" if self._filters
+            else f"{total} product(s) tracked"
+        )
 
     # --- background startup load --------------------------------------------
 
@@ -423,10 +462,9 @@ class MainWindow(QMainWindow):
             self._trend_cache = extras["trend_cache"]
         if "period_prices" in extras or "first_prices" in extras:
             set_base_prices(extras.get("period_prices", {}), extras.get("first_prices"))
-        if "group_names" in extras:
-            self._group_names = extras["group_names"]
         if "groups" in extras:
-            self._fill_list_combo(extras["groups"])
+            self._set_groups(*extras["groups"])
+            self._fill_list_combo(self._groups)
         self._loaded = True
         self._load_task = None
         self.reload(products=self._last_products)
@@ -457,12 +495,9 @@ class MainWindow(QMainWindow):
     # --- List dropdown (which group a new product goes into) -------------------
 
     def _fill_list_combo(self, groups) -> None:
-        """Rebuild the items from [(id, name)], keeping the current choice (or the
-        saved one on first fill); falls back to "No list" if it was deleted."""
+        """Rebuild the items from [(id, name)], keeping the current choice; falls
+        back to "No list" if it was deleted."""
         current = self.list_combo.currentData()
-        if current is None and self.list_combo.count() <= 1:
-            saved = self._settings.value("add_to_list_id")
-            current = int(saved) if saved not in (None, "", "None") else None
         self.list_combo.blockSignals(True)
         self.list_combo.clear()
         self.list_combo.addItem("No list", None)
@@ -475,11 +510,8 @@ class MainWindow(QMainWindow):
         self.list_combo.blockSignals(False)
 
     def _reload_list_combo(self) -> None:
-        try:
-            groups = [(g.id, g.name) for g in repo.list_groups()]
-        except Exception:
-            return  # keep the items we have
-        self._fill_list_combo(groups)
+        self._load_groups()
+        self._fill_list_combo(self._groups)
 
     def _on_list_chosen(self, index: int) -> None:
         data = self.list_combo.itemData(index)
@@ -490,19 +522,79 @@ class MainWindow(QMainWindow):
                 self._reload_list_combo()
                 self.list_combo.setCurrentIndex(self.list_combo.findData(group.id))
             else:  # cancelled: back to the previous choice
-                saved = self._settings.value("add_to_list_id")
-                prev = int(saved) if saved not in (None, "", "None") else None
+                prev = self._list_choice
                 index = self.list_combo.findData(prev) if prev is not None else 0
                 self.list_combo.setCurrentIndex(max(index, 0))
-        chosen = self.list_combo.currentData()
-        self._settings.setValue("add_to_list_id", "" if chosen in (None, _NEW_LIST) else chosen)
+        self._list_choice = self.list_combo.currentData()
 
-    def _load_group_names(self) -> None:
-        """One batched query for the List column (which groups each product is in)."""
+    def _reset_list_choice(self) -> None:
+        self.list_combo.setCurrentIndex(0)  # "No list"
+        self._list_choice = None
+
+    def _load_groups(self) -> None:
+        """One batched load of the groups and who is in them, for the List column,
+        the List dropdown and the right-click menu."""
         try:
-            self._group_names = repo.group_names_by_product()
+            self._set_groups(*repo.group_memberships())
         except Exception:
-            pass  # keep the previous names; the column just won't update this time
+            pass  # keep the previous groups; they just won't update this time
+
+    def _set_groups(self, groups, group_ids) -> None:
+        names = dict(groups)
+        self._groups = groups
+        self._group_ids = group_ids
+        self._group_names = {pid: [names[gid] for gid in ids] for pid, ids in group_ids.items()}
+
+    # --- column filters ------------------------------------------------------
+
+    def _filter_keys(self, product, col) -> set:
+        """The option key(s) a product falls under in a filterable column."""
+        if col == COL_LIST:
+            return set(self._group_names.get(product.id) or [_NO_LIST])
+        if col == COL_CHANGE:
+            pct = price_change_pct(product)
+            if pct is None:
+                return {"none"}
+            if abs(pct) < 0.05:  # shown as 0.0%
+                return {"flat"}
+            return {"up" if pct > 0 else "down"}
+        if col == COL_TREND:
+            return {self._trend_cache.get(product.id, ("unknown", None))[0]}
+        ok = getattr(product, "last_scrape_ok", None)  # COL_STATUS
+        return {"idle" if ok is None else "ok" if ok else "error"}
+
+    def _passes_filters(self, product) -> bool:
+        return all(self._filter_keys(product, col) & allowed
+                   for col, allowed in self._filters.items())
+
+    def _filter_options(self, col) -> list:
+        if col != COL_LIST:
+            return list(_FILTER_OPTIONS[col])
+        names = {name for group in self._group_names.values() for name in group}
+        # Keep a filtered-on list that has since been emptied or renamed visible.
+        names |= self._filters.get(COL_LIST, set()) - {_NO_LIST}
+        return ([(_NO_LIST, "(No list)")]
+                + [(name, name) for name in sorted(names, key=name_sort_key)])
+
+    def _show_filter(self, col: int) -> None:
+        if not self._ready():
+            return  # filtering needs the trend / price / group data
+        popup = FilterPopup(self._filter_options(col), self._filters.get(col), parent=self)
+        popup.applied.connect(partial(self._set_filter, col))
+        header = self.table.horizontalHeader()
+        popup.show_below(header.mapToGlobal(
+            QPoint(header.sectionViewportPosition(col), header.height())))
+
+    def _set_filter(self, col: int, allowed) -> None:
+        """Show only rows matching `allowed` in this column (None = no filter).
+        Filters on several columns combine. They last until the app closes, so a
+        new session never starts with products missing."""
+        if allowed is None:
+            self._filters.pop(col, None)
+        else:
+            self._filters[col] = allowed
+        self.table.horizontalHeader().set_active_columns(self._filters)
+        self.reload()
 
     # --- sorting -----------------------------------------------------------
 
@@ -667,11 +759,13 @@ class MainWindow(QMainWindow):
         checked_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.setItem(row, COL_CHECKED, checked_item)
 
-    def _update_row(self, product_id) -> None:
+    def _update_row(self, product_id, product=None) -> None:
         """Refresh just one row's value cells in place (no full reload), so the
-        scroll position and focus aren't disturbed by a single-row refresh."""
+        scroll position and focus aren't disturbed by a single-row refresh.
+        `product` is the freshly saved product, if the caller has it."""
         row = self._row_for_product.get(product_id)
-        product = repo.get_product(product_id)
+        if product is None and row is not None:
+            product = repo.get_product(product_id)
         if row is None or product is None:
             self.reload()  # fallback: product not currently shown
             return
@@ -854,11 +948,13 @@ class MainWindow(QMainWindow):
         ids = [p.id for p in displayed]
         if product_id not in ids:
             return
-        i = ids.index(product_id)
-        j = i + delta
-        if j < 0 or j >= len(ids):
+        # Step over the neighbor on screen: a filter may hide rows in between.
+        visible = [p.id for p in displayed if p.id == product_id or self._passes_filters(p)]
+        j = visible.index(product_id) + delta
+        if j < 0 or j >= len(visible):
             return  # already at the edge
-        ids[i], ids[j] = ids[j], ids[i]
+        ids.remove(product_id)
+        ids.insert(ids.index(visible[j]) + (1 if delta > 0 else 0), product_id)
         repo.reorder_products(ids)
         # A manual move commits to manual ordering so the change is visible.
         if self._sort_column is not None:
@@ -931,8 +1027,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Add to list",
                                     f"The product was added, but not to the list:\n{exc}")
         self.url_input.clear()
+        # Next product starts at "No list" (unless another list was already picked
+        # for it while this one was being fetched).
+        if self.list_combo.currentData() == group_id:
+            self._reset_list_choice()
         self.reload()
         suffix = f" → {list_name}" if list_name else ""
+        if product.id not in self._row_for_product:
+            suffix += " (hidden by the current filter)"
         if getattr(product, "revived", False):
             self.statusBar().showMessage(f"Restored: {data.name} — price history reattached{suffix}")
         else:
@@ -973,6 +1075,7 @@ class MainWindow(QMainWindow):
         self._single_active.discard(product_id)
         self._update_refresh_ui()
         ok, message, hit = data.ok, None, None
+        product = None
         events = []
         if data.ok:
             try:
@@ -989,8 +1092,9 @@ class MainWindow(QMainWindow):
             message = data.error or "Scrape failed"
         # Update only this row in place (no full reload) so the scroll position
         # and focus stay put, then set the indicator.
-        self._recompute_trends()  # this product gained a history point
-        self._update_row(product_id)
+        if product is not None:
+            self._recompute_trend(product_id)  # it gained a history point
+        self._update_row(product_id, product)
         self._refresh_cart_if_open()   # reflect the new price in an open cart
         self._refresh_group_if_open()  # …and in an open group view
         if ok:
@@ -1072,15 +1176,14 @@ class MainWindow(QMainWindow):
         if self._pending_refresh <= 0:
             self._finalize_refresh()
 
-    def _guard_price(self, product_id, price):
+    def _guard_price(self, current, price):
         """Hold a suspicious price jump until a second consecutive scan confirms
         it, so a one-off bad scrape (e.g. a recommended product's price picked up
-        by mistake) never gets written to history. Returns the price to save, or
-        None to keep the last known price."""
+        by mistake) never gets written to history. `current` is the stored
+        product. Returns the price to save, or None to keep the last known price."""
         if price is None:
             return None
-        current = repo.get_product(product_id)
-        old = current.last_price if current is not None else None
+        product_id, old = current.id, current.last_price
         if not self._is_suspicious_jump(old, price):
             self._pending_price.pop(product_id, None)
             return price
@@ -1112,7 +1215,10 @@ class MainWindow(QMainWindow):
         ``(product, changed, back_in_stock, target_hit)`` or ``(None, False,
         False, False)``.
         """
-        price = self._guard_price(product_id, data.price)
+        current = repo.get_product(product_id)
+        if current is None:
+            return None, False, False, False
+        price = self._guard_price(current, data.price)
         product = repo.apply_scrape_result(
             product_id,
             name=data.name,
@@ -1120,6 +1226,7 @@ class MainWindow(QMainWindow):
             currency=data.currency,
             stock=data.stock,
             image_url=data.image_url,
+            current=current,
         )
         if product is None:
             return None, False, False, False
@@ -1244,6 +1351,9 @@ class MainWindow(QMainWindow):
             item = self.table.item(row, COL_NAME)
             if item is not None:
                 return item.text()
+        for product in self._last_products:  # hidden by a filter
+            if product.id == product_id:
+                return product.name or product.url
         return ""
 
     def _refresh_summary_message(self, total, failures) -> str:
@@ -1418,11 +1528,8 @@ class MainWindow(QMainWindow):
         if not self._ready(quiet=True):
             return
         products = repo.list_products()
-        for product in products:
-            repo.record_price_snapshot(
-                product.id, price=product.last_price, stock=product.last_stock
-            )
         if products:
+            repo.record_price_snapshots(products)
             self.statusBar().showMessage(f"Logged hourly snapshot for {len(products)} product(s)")
 
     def _persist_session(self) -> None:
@@ -1628,6 +1735,9 @@ class MainWindow(QMainWindow):
         header_state = self._settings.value("header_state_v10")
         if header_state is not None:
             self.table.horizontalHeader().restoreState(header_state)
+        for col, width in _FILTER_MIN_WIDTHS.items():
+            if self.table.columnWidth(col) < width:
+                self.table.setColumnWidth(col, width)
         close_to_tray = self._settings.value("close_to_tray", True, type=bool)
         self.tray_checkbox.setChecked(bool(close_to_tray) and self._tray_available)
         self.tray_checkbox.setEnabled(self._tray_available)
@@ -1889,8 +1999,9 @@ class MainWindow(QMainWindow):
         product_id = next((pid for pid, r in self._row_for_product.items() if r == row), None)
         if product_id is None:
             return
-        groups = repo.list_groups()
-        current = {g.id for g in repo.groups_for_product(product_id)}
+        # Kept current by reload(), so the menu opens without waiting for them.
+        groups = self._groups
+        current = set(self._group_ids.get(product_id, ()))
 
         menu = QMenu(self)
         menu.addAction("Search on Google…", partial(self._search_google, product_id))
@@ -1902,26 +2013,26 @@ class MainWindow(QMainWindow):
             for term in suggestions:
                 sug_menu.addAction(f"Search: {term}", partial(self._open_google, term))
         menu.addSeparator()
-        if product_id in repo.cart_product_ids():
+        if repo.is_in_cart(product_id):
             menu.addAction("Remove from cart", partial(self._remove_from_cart, product_id))
         else:
             menu.addAction("Add to cart", partial(self._add_to_cart, product_id))
         menu.addSeparator()
         add_menu = menu.addMenu("Add to group")
-        for group in groups:
-            if group.id in current:
+        for group_id, name in groups:
+            if group_id in current:
                 continue
-            add_menu.addAction(group.name, partial(self._add_to_group, group.id, product_id))
+            add_menu.addAction(name, partial(self._add_to_group, group_id, product_id))
         if add_menu.actions():
             add_menu.addSeparator()
         add_menu.addAction("New group…", partial(self._add_to_new_group, product_id))
 
         if current:
             remove_menu = menu.addMenu("Remove from group")
-            for group in groups:
-                if group.id in current:
+            for group_id, name in groups:
+                if group_id in current:
                     remove_menu.addAction(
-                        group.name, partial(self._remove_from_group, group.id, product_id)
+                        name, partial(self._remove_from_group, group_id, product_id)
                     )
         menu.addSeparator()
         menu.addAction("Manage groups…", self._open_groups)

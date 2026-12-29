@@ -19,7 +19,7 @@ TREND_DAYS = 7  # same window as MainWindow._recompute_trends
 class _Signals(QObject):
     products = Signal(object)  # list of products
     extras = Signal(object)    # dict: trend_cache / period_prices / first_prices /
-                               #       group_names / groups
+                               #       groups (from repo.group_memberships)
     failed = Signal(str)       # the product list couldn't be loaded
 
 
@@ -61,11 +61,7 @@ class StartupLoadTask(QRunnable):
         except Exception:
             pass
         try:
-            extras["group_names"] = repo.group_names_by_product()
-        except Exception:
-            pass
-        try:
-            extras["groups"] = [(g.id, g.name) for g in repo.list_groups()]
+            extras["groups"] = repo.group_memberships()
         except Exception:
             pass
         self._emit(self.signals.extras, extras)
