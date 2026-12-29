@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from core.cloud import auth
 from services import telegram as tg
 from services.timescales import DEFAULT_TIMESCALE, TIMESCALE_LABELS
-from ui.db_worker import db
+from ui.db_worker import db, web
 from ui.theme import DEFAULT_THEME, THEME_CHOICES, apply_theme, user_font_size
 from ui.ui_state import restore_geometry, save_geometry
 
@@ -258,10 +258,10 @@ class SettingsDialog(QDialog):
         buttons = QHBoxLayout()
         save = QPushButton("Save")
         save.clicked.connect(self._save_telegram)
-        test = QPushButton("Send test")
-        test.clicked.connect(self._test_telegram)
+        self.test_button = QPushButton("Send test")
+        self.test_button.clicked.connect(self._test_telegram)
         buttons.addWidget(save)
-        buttons.addWidget(test)
+        buttons.addWidget(self.test_button)
         buttons.addStretch(1)
         form.addRow(buttons)
         return box
@@ -273,11 +273,21 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "Telegram", "Telegram settings saved.")
 
     def _test_telegram(self) -> None:
-        ok, error = tg.send_test(self.tg_token.text().strip(), self.tg_chat.text().strip())
-        if ok:
-            QMessageBox.information(self, "Telegram", "Test message sent ✅")
-        else:
-            QMessageBox.warning(self, "Telegram", error or "Failed to send.")
+        token, chat = self.tg_token.text().strip(), self.tg_chat.text().strip()
+        self.test_button.setEnabled(False)
+        self.test_button.setText("Sending…")
+
+        def finish(result):
+            ok, error = result
+            self.test_button.setText("Send test")
+            self.test_button.setEnabled(True)
+            if ok:
+                QMessageBox.information(self._box_parent(), "Telegram", "Test message sent ✅")
+            else:
+                QMessageBox.warning(self._box_parent(), "Telegram", error or "Failed to send.")
+
+        web.run(lambda: tg.send_test(token, chat), finish,
+                lambda exc: finish((False, str(exc))), owner=self)
 
     # --- export ------------------------------------------------------------
 

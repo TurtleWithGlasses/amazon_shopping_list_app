@@ -165,3 +165,7 @@ class DbWorker(QObject):
 
 
 db = DbWorker()
+
+#: A second thread for slow requests that have nothing to do with the database, so a
+#: server that doesn't answer never holds up a save.
+web = DbWorker()

@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
 
 from core.cloud import auth, session_store
-from ui.db_worker import db
+from ui.db_worker import db, web
 from ui.login_dialog import LoginDialog
 from ui.reset_password_dialog import ResetPasswordDialog
 from ui.settings_dialog import SettingsDialog
@@ -240,3 +240,53 @@ def test_name_change_finishing_after_settings_closed(settings, server, boxes, pa
     server.release.set()
     wait_for(lambda: boxes)
     assert renamed == [1] and boxes == [("information", "Saved", parent)]
+
+
+@pytest.mark.parametrize("answer, close, kind", [
+    ((True, ""), False, "information"),
+    ((False, "Telegram error: chat not found"), False, "warning"),
+    ((True, ""), True, "information"),
+])
+def test_telegram_test_does_not_hold_up_saves(settings, boxes, parent, monkeypatch,
+                                              answer, close, kind):
+    calls, release = [], threading.Event()
+
+    def send_test(token, chat):
+        calls.append((token, chat))
+        assert release.wait(5)
+        return answer
+
+    monkeypatch.setattr("services.telegram.send_test", send_test)
+    settings.tg_token.setText(" tok ")
+    settings.tg_chat.setText("42")
+    settings.test_button.click()
+    settings.test_button.click()  # disabled by now
+    wait_for(lambda: calls)
+    assert settings.test_button.text() == "Sending…"
+    saved = []
+    db.run(lambda: 1, saved.append)
+    wait_for(lambda: saved)  # while Telegram still hasn't answered
+    assert not boxes
+    if close:
+        settings.accept()
+    release.set()
+    wait_for(lambda: boxes)
+    assert calls == [("tok", "42")]
+    assert boxes == [(kind, "Telegram", parent if close else settings)]
+    assert settings.test_button.isEnabled() and settings.test_button.text() == "Send test"
+
+
+def test_telegram_result_is_dropped_after_logout(settings, boxes, monkeypatch):
+    calls, release = [], threading.Event()
+    monkeypatch.setattr("services.telegram.send_test",
+                        lambda *a: (calls.append(a), release.wait(5), (True, ""))[-1])
+    settings.test_button.click()
+    wait_for(lambda: calls)
+    started = time.monotonic()
+    web.flush(0)
+    assert time.monotonic() - started < 1
+    release.set()
+    delivered = []
+    web.run(lambda: 1, delivered.append)
+    wait_for(lambda: delivered)
+    assert not boxes
