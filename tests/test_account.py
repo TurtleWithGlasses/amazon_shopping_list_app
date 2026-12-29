@@ -389,3 +389,37 @@ def test_closing_stops_the_retries(auto, saved, monkeypatch):
     assert db.flush(2)
     assert len(auto.calls) == 1 and saved == []
     assert not timer.isActive()
+
+
+@pytest.mark.parametrize("error", [None, ConnectionError("no network")])
+def test_sign_out_in_background_then_sign_in(login, server, saved, monkeypatch, error):
+    import main
+    failures = []
+    db.failed.connect(lambda *a: failures.append(a))
+    release = threading.Event()
+    order = []
+
+    def sign_out():
+        order.append("out")
+        assert release.wait(5)
+        auth.forget_user()  # what the real one does last
+        if error:
+            raise error
+
+    def sign_in(email, password):
+        order.append("in")
+        auth._current_user = SimpleNamespace(email=email)
+
+    monkeypatch.setattr(auth, "sign_out", sign_out)
+    monkeypatch.setattr(auth, "sign_in", sign_in)
+    monkeypatch.setattr(auth, "_current_user", SimpleNamespace(email="old@example.com"))
+    main._sign_out()
+    assert not auth.is_logged_in() and saved == ["cleared"]  # without waiting
+    login.login_button.click()
+    wait_for(lambda: order)
+    QTest.qWait(50)
+    assert order == ["out"] and login.isVisible()
+    release.set()
+    wait_for(lambda: not login.isVisible())
+    assert order == ["out", "in"] and auth.current_email() == "a@example.com"
+    assert not failures

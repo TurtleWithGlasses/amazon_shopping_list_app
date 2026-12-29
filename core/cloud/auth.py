@@ -73,6 +73,12 @@ def sign_out() -> None:
         _current_user = None
 
 
+def forget_user() -> None:
+    """Count as signed out from now on, without contacting the server."""
+    global _current_user
+    _current_user = None
+
+
 def current_user_id() -> Optional[str]:
     return _current_user.id if _current_user else None
 

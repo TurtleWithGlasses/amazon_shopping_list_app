@@ -30,10 +30,21 @@ def _ensure_logged_in(guard=None) -> bool:
     return result == QDialog.DialogCode.Accepted
 
 
+def _sign_out() -> None:
+    """Forget the user here at once and tell the server in the background. A new
+    sign-in uses the same thread, so it can't overtake the sign-out."""
+    from core.cloud import auth, session_store
+
+    auth.forget_user()
+    session_store.clear_session()
+    # No connection: this computer is signed out all the same.
+    db.run(auth.sign_out, error=lambda exc: None)
+
+
 def _run_cloud(app: QApplication, guard=None) -> None:
     """Login → main window loop. Logout returns to the login screen."""
     from core import datastore
-    from core.cloud import auth, repository as cloud_repo, session_store
+    from core.cloud import repository as cloud_repo
 
     while True:
         if not _ensure_logged_in(guard):
@@ -48,8 +59,7 @@ def _run_cloud(app: QApplication, guard=None) -> None:
         db.flush()  # finish pending saves while still signed in
         web.flush(0)  # nothing to save there: just forget the results
         if getattr(window, "logout_requested", False):
-            auth.sign_out()
-            session_store.clear_session()
+            _sign_out()
             continue  # require sign-in again
         return  # normal quit
 

@@ -661,7 +661,13 @@ edit / move) clears the cache.
 - If it fails, the window says why: the saved sign-in expired, or there's no connection
   (the saved token is kept for the next launch).
 - Starting the app a second time brings up the sign-in window if it is open.
-- *Still on the GUI thread:* the sign-out after Log out, while no window is open.
+
+**v0.21.13:** signing out runs in the background.
+- After Log out the user is forgotten on this computer at once and the sign-in window
+  opens; the server is told on the `db` thread. A new sign-in waits for that to finish.
+- Fixed: logging out without a connection ended the app with an error and kept the saved
+  sign-in, so the next launch signed the user in again.
+- Saves still pending at Log out are finished first (`db.flush`, up to 15 s), as before.
 
 ---
 
