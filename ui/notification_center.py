@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QMenu,
     QMessageBox,
@@ -23,7 +22,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core import datastore as repo
 from ui.theme import link_color
 
 _GEOMETRY_KEY = "notif_center/geometry"
@@ -41,7 +39,8 @@ _PRICE_DOWN_COLOR = QColor("#2e9e44")  # price fell → green
 
 class NotificationCenterDialog(QDialog):
     def __init__(self, rows, on_clear, on_open=None, on_graph=None, on_delete=None,
-                 on_refresh=None, on_edit=None, parent=None):
+                 on_refresh=None, on_edit=None, get_groups=None, on_add_to_group=None,
+                 on_new_group=None, on_add_to_cart=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Notifications")
         self._on_clear = on_clear
@@ -50,6 +49,10 @@ class NotificationCenterDialog(QDialog):
         self._on_delete = on_delete
         self._on_refresh = on_refresh
         self._on_edit = on_edit
+        self._get_groups = get_groups  # product id -> ([(id, name)], ids it is in)
+        self._on_add_to_group = on_add_to_group
+        self._on_new_group = on_new_group
+        self._on_add_to_cart = on_add_to_cart
 
         layout = QVBoxLayout(self)
         if rows:
@@ -141,16 +144,16 @@ class NotificationCenterDialog(QDialog):
         menu = QMenu(self)
 
         # Add to a group (skip ones the product is already in) or a new group.
-        current = {g.id for g in repo.groups_for_product(product_id)}
+        groups, current = self._get_groups(product_id)
         add_menu = menu.addMenu("Add to group")
-        for group in repo.list_groups():
-            if group.id not in current:
-                add_menu.addAction(group.name, partial(self._add_to_group, group.id, product_id))
+        for group_id, name in groups:
+            if group_id not in current:
+                add_menu.addAction(name, partial(self._on_add_to_group, group_id, product_id))
         if add_menu.actions():
             add_menu.addSeparator()
-        add_menu.addAction("New group…", partial(self._add_to_new_group, product_id))
+        add_menu.addAction("New group…", lambda: self._on_new_group(product_id, parent=self))
 
-        menu.addAction("Add to cart", partial(self._add_to_cart, product_id))
+        menu.addAction("Add to cart", partial(self._on_add_to_cart, product_id))
         menu.addSeparator()
         if self._on_refresh is not None:
             menu.addAction("Refresh", lambda: self._on_refresh(product_id))
@@ -162,18 +165,6 @@ class NotificationCenterDialog(QDialog):
             menu.addSeparator()
             menu.addAction("Delete", lambda: self._on_delete(product_id))
         menu.exec(self.table.viewport().mapToGlobal(pos))
-
-    def _add_to_group(self, group_id, product_id) -> None:
-        repo.add_to_group(group_id, product_id)
-
-    def _add_to_new_group(self, product_id) -> None:
-        name, ok = QInputDialog.getText(self, "New group", "Group name:")
-        if ok and name.strip():
-            group = repo.create_group(name.strip())
-            repo.add_to_group(group.id, product_id)
-
-    def _add_to_cart(self, product_id) -> None:
-        repo.add_to_cart(product_id)
 
     # --- persistence -------------------------------------------------------
 

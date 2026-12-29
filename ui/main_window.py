@@ -1,7 +1,8 @@
 """Main application window: product table, add/refresh, edit/delete, graph, export."""
 import os
 import threading
-from datetime import datetime, timedelta, timezone
+from collections import Counter
+from datetime import datetime, timezone
 from functools import partial
 from urllib.parse import quote_plus, urlparse
 
@@ -45,7 +46,6 @@ from services.notifications import NotificationService
 from core.scraping.browser import CancelToken
 from services.scrape_worker import ScrapeTask
 from services.suggestions import complement_terms
-from services.trend import price_trend
 from services.stock import OUT_OF_STOCK, classify_stock
 from services.telegram import TelegramNotifier
 from services.updater import DownloadTask, UpdateCheckTask
@@ -56,13 +56,13 @@ from ui.change_cell import (
     change_header,
     change_item,
     current_period,
-    period_cutoffs,
     price_change_pct,
     set_base_prices,
     set_period,
 )
 from ui.changes_dialog import StartupChangesDialog
 from ui.column_filter import FilterHeader, FilterPopup
+from ui.db_worker import db
 from ui.edit_dialog import EditProductDialog
 from ui.graph_dialog import GraphDialog
 from ui.icons import app_icon
@@ -70,7 +70,7 @@ from ui.image_cache import ImageLoader
 from ui.logos import logo_key, logo_pixmap
 from ui.notifications import TrayChannel
 from ui.settings_dialog import SettingsDialog
-from ui.startup_loader import StartupLoadTask
+from ui.startup_loader import StartupLoadTask, load_extras, load_lists, load_trend
 from ui.formatting import format_price
 from ui.theme import STOP_BUTTON_QSS, link_color
 
@@ -175,7 +175,13 @@ class MainWindow(QMainWindow):
         self._group_names = {}         # product id -> [group names] (List column)
         self._loaded = False           # startup data in? (actions wait until then)
         self._filters = {}             # column -> allowed option keys (absent = no filter)
-        self._last_products = []       # the list the table was last built from
+        self._cart_ids = set()         # product ids in the cart
+        # Every tracked product in manual order, kept current as results are saved.
+        # Sorting, filtering, menus and dialogs use this instead of the database.
+        self._last_products = []
+        self._reload_message = None    # status text to show when a reload lands
+        self._saving = 0               # batch results fetched but not saved yet
+        self._adding = False           # an Add Product is being checked / fetched / saved
         self._load_task = None
         self._load_retry_ms = 3000
         # Owned by the window, so a pending retry dies with it (e.g. on logout).
@@ -213,6 +219,8 @@ class MainWindow(QMainWindow):
         self._tray_stop_action = None
         self._notif_log = NotificationLog(notifications_path())  # in-app bell history
 
+        db.failed.connect(self._on_db_failed)
+        self._db_error_box = None
         set_period(self._settings.value("change_period", DEFAULT_PERIOD))  # Change column
         self._build_menu()
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._stop_refresh)  # Esc = Stop
@@ -283,7 +291,7 @@ class MainWindow(QMainWindow):
         self.url_input.returnPressed.connect(self._add_product)
         # Which group (list) a newly added product goes into; goes back
         # to "No list" after each add.
-        self.list_combo = _ListCombo(self._reload_list_combo)
+        self.list_combo = _ListCombo(self._fill_list_combo)
         self.list_combo.setToolTip("Add the new product to this list (group)")
         self.list_combo.setMinimumContentsLength(12)
         self.list_combo.addItem("No list", None)
@@ -371,58 +379,53 @@ class MainWindow(QMainWindow):
 
     # --- data → table ------------------------------------------------------
 
-    def _recompute_trends(self, days: int = 7) -> None:
-        """Refresh the price-trend cache in one batched history query, so the
-        Trend column never costs a per-row query on reload (Phase 37)."""
-        since = datetime.now(timezone.utc) - timedelta(days=days)
-        try:
-            history = repo.recent_history(since)
-        except Exception:
-            return  # leave the previous cache; trends just won't update this time
-        self._trend_cache = {pid: price_trend(points) for pid, points in history.items()}
+    def reload(self, message=None) -> None:
+        """Re-read products, groups and cart in the background, then rebuild the
+        table. Call it after submitting a write: it sees that write, and replaces any
+        older reload still on its way. `message` (text, or a function returning it)
+        is shown in the status bar once the table is up to date."""
+        if message is not None:
+            self._reload_message = message
+        db.run(load_lists, self._on_reloaded, self._on_reload_failed, key="reload", owner=self)
 
-    def _recompute_trend(self, product_id, days: int = 7) -> None:
-        """Same, for one product: loads only that product's history."""
-        since = datetime.now(timezone.utc) - timedelta(days=days)
-        try:
-            points = repo.get_price_history(product_id, since)
-        except Exception:
-            return
-        self._trend_cache[product_id] = price_trend((p.captured_at, p.price) for p in points)
+    def _on_reloaded(self, lists) -> None:
+        self._last_products = lists["products"]
+        self._apply_lists(lists)
+        self._render()
+        message, self._reload_message = self._reload_message, None
+        if message is not None:
+            self.statusBar().showMessage(message() if callable(message) else message)
 
-    def _recompute_period_prices(self) -> None:
-        """Fetch every product's price 1W / 1M / 3M / 6M / 1Y ago in one batched
-        query and cache it for the Change column — so switching the period,
-        sorting and rebuilding tables never query. Run at startup and after
-        each batch refresh (a single-row refresh doesn't move those old prices)."""
-        try:
-            prices = repo.prices_at(period_cutoffs(datetime.now(timezone.utc)))
-        except Exception:
-            return  # keep the previous cache (e.g. cloud function not installed yet)
-        try:
-            first = repo.first_prices()  # fallback for products younger than a period
-        except Exception:
-            first = None  # keep the previous first-price cache
-        set_base_prices(prices, first)
+    def _on_reload_failed(self, exc) -> None:
+        self._reload_message = None
+        self._render()  # what we have; also clears leftover "refreshing" marks
+        self.statusBar().showMessage(f"Couldn't reload the list: {exc}")
 
-    def reload(self, products=None) -> None:
-        """Rebuild the table. With `products`, render that list as-is (used by the
-        background startup load); otherwise query the store."""
+    def _apply_lists(self, lists) -> None:
+        """Groups and cart from a load; a part that failed keeps its old value."""
+        if "groups" in lists:
+            self._set_groups(*lists["groups"])
+        if "cart" in lists:
+            self._cart_ids = lists["cart"]
+
+    def _render(self) -> None:
+        """Rebuild the table from the products in memory (no database)."""
         # Preserve the scroll position: rebuilding the table resets the
         # scrollbar to the top, which yanks the view up after Add/refresh/move.
         scroll = self.table.verticalScrollBar().value()
-        if products is None:
-            self._load_groups()  # before sorting: the List column can be the sort key
-            products = repo.list_products()
-        self._last_products = products
-        total = len(products)
-        products = [p for p in self._sort_products(products) if self._passes_filters(p)]
+        total = len(self._last_products)
+        products = [p for p in self._sort_products(self._last_products)
+                    if self._passes_filters(p)]
         self.table.setRowCount(0)
         self._status_cells = {}
         self._row_refresh_buttons = {}
         self._row_for_product = {}
-        for product in products:
-            self._append_row(product)
+        self._link_color = link_color()  # reads the settings: once, not per row
+        self.table.setRowCount(len(products))
+        for row, product in enumerate(products):
+            self._fill_row(row, product)
+        for product_id in self._single_active:
+            self._set_row_status(product_id, "refreshing")
         # Restore now (clamped to the new range) and again after the view
         # finishes its layout, so the offset sticks even if the range updated late.
         self.table.verticalScrollBar().setValue(scroll)
@@ -431,6 +434,59 @@ class MainWindow(QMainWindow):
             f"Showing {len(products)} of {total} product(s) — filtered" if self._filters
             else f"{total} product(s) tracked"
         )
+
+    def _load_extras(self) -> None:
+        """Refresh the Trend and Change data after new prices came in."""
+        db.run(load_extras, self._on_extras, key="extras", owner=self, background=True)
+
+    def _on_extras(self, extras) -> None:
+        self._apply_extras(extras)
+        computed = {COL_CHANGE, COL_TREND}
+        if self._sort_column in computed or computed & self._filters.keys():
+            message = self.statusBar().currentMessage()
+            self._render()  # rows may move, appear or disappear
+            self.statusBar().showMessage(message)
+        else:
+            for product in self._last_products:
+                row = self._row_for_product.get(product.id)
+                if row is not None:
+                    self._fill_value_cells(row, product)
+
+    def _apply_extras(self, extras) -> None:
+        """Trends and past prices from a load; a part that failed keeps its old value."""
+        self._trend_cache = extras.get("trend_cache", self._trend_cache)
+        set_base_prices(extras.get("period_prices"), extras.get("first_prices"))
+
+    def _product(self, product_id):
+        return next((p for p in self._last_products if p.id == product_id), None)
+
+    def _with_product(self, product_id, action) -> None:
+        """Call `action(product)`: at once if it's in the list, else after looking it
+        up (old notifications can point to a removed product)."""
+        product = self._product(product_id)
+        if product is not None:
+            action(product)
+        else:
+            db.run(lambda: repo.get_product(product_id),
+                   lambda found: action(found) if found is not None else None, owner=self)
+
+    def _cache_product(self, product) -> None:
+        """Put a freshly saved product into the in-memory list."""
+        self._last_products = [product if p.id == product.id else p
+                               for p in self._last_products]
+
+    def _on_db_failed(self, what, exc) -> None:
+        """A database call without its own error handling failed. For something the
+        user did, say so in a window, one at a time; then show what is really stored."""
+        self.statusBar().showMessage(f"Database problem: {exc}")
+        if not what:
+            return
+        if self._db_error_box is None or not self._db_error_box.isVisible():
+            box = QMessageBox(QMessageBox.Icon.Warning, "Not saved", f"Couldn't {what}:\n{exc}",
+                              QMessageBox.StandardButton.Ok, QApplication.activeWindow() or self)
+            self._db_error_box = box
+            box.open()
+        self.reload()
 
     # --- background startup load --------------------------------------------
 
@@ -443,7 +499,7 @@ class MainWindow(QMainWindow):
         task.signals.extras.connect(self._on_initial_extras)
         task.signals.failed.connect(self._on_initial_load_failed)
         self._load_task = task  # keep the signals object alive
-        self._pool.start(task)
+        db.run(task.run, owner=self, background=True)
 
     def _on_initial_products(self, products) -> None:
         """Step 1: the product list is in — show the rows now (Change / Trend /
@@ -451,23 +507,20 @@ class MainWindow(QMainWindow):
         self._load_retry_ms = 3000
         self._loading_label.setText("Loading data…")
         self._loading_label.setToolTip("")
-        self.reload(products=products)
+        self._last_products = products
+        self._render()
         self._table_stack.setCurrentWidget(self.table)
         self.statusBar().showMessage(f"{len(products)} product(s) — loading prices…")
 
     def _on_initial_extras(self, extras) -> None:
-        """Step 2: trends, past prices and group names are in — re-render the rows
+        """Step 2: trends, past prices, groups and cart are in — re-render the rows
         from the list already shown, then unlock the actions."""
-        if "trend_cache" in extras:
-            self._trend_cache = extras["trend_cache"]
-        if "period_prices" in extras or "first_prices" in extras:
-            set_base_prices(extras.get("period_prices", {}), extras.get("first_prices"))
-        if "groups" in extras:
-            self._set_groups(*extras["groups"])
-            self._fill_list_combo(self._groups)
+        self._apply_extras(extras)
+        self._apply_lists(extras)
+        self._fill_list_combo()
         self._loaded = True
         self._load_task = None
-        self.reload(products=self._last_products)
+        self._render()
         self._update_loading_controls()
 
     def _on_initial_load_failed(self, message) -> None:
@@ -494,14 +547,14 @@ class MainWindow(QMainWindow):
 
     # --- List dropdown (which group a new product goes into) -------------------
 
-    def _fill_list_combo(self, groups) -> None:
-        """Rebuild the items from [(id, name)], keeping the current choice; falls
-        back to "No list" if it was deleted."""
+    def _fill_list_combo(self) -> None:
+        """Rebuild the items from the current groups, keeping the current choice;
+        falls back to "No list" if it was deleted."""
         current = self.list_combo.currentData()
         self.list_combo.blockSignals(True)
         self.list_combo.clear()
         self.list_combo.addItem("No list", None)
-        for group_id, name in groups:
+        for group_id, name in self._groups:
             self.list_combo.addItem(name, group_id)
         self.list_combo.insertSeparator(self.list_combo.count())
         self.list_combo.addItem("New list…", _NEW_LIST)
@@ -509,35 +562,28 @@ class MainWindow(QMainWindow):
         self.list_combo.setCurrentIndex(max(index, 0))
         self.list_combo.blockSignals(False)
 
-    def _reload_list_combo(self) -> None:
-        self._load_groups()
-        self._fill_list_combo(self._groups)
-
     def _on_list_chosen(self, index: int) -> None:
-        data = self.list_combo.itemData(index)
-        if data == _NEW_LIST:
-            name, ok = QInputDialog.getText(self, "New list", "List name:")
-            if ok and name.strip():
-                group = repo.create_group(name.strip())
-                self._reload_list_combo()
-                self.list_combo.setCurrentIndex(self.list_combo.findData(group.id))
-            else:  # cancelled: back to the previous choice
-                prev = self._list_choice
-                index = self.list_combo.findData(prev) if prev is not None else 0
-                self.list_combo.setCurrentIndex(max(index, 0))
+        if self.list_combo.itemData(index) != _NEW_LIST:
+            self._list_choice = self.list_combo.itemData(index)
+            return
+        # Back to the previous choice until the new list exists.
+        self._select_list(self._list_choice)
+        name, ok = QInputDialog.getText(self, "New list", "List name:")
+        if ok and name.strip():
+            db.run(lambda: repo.create_group(name.strip()), self._on_list_created,
+                   what="create the list", owner=self)
+
+    def _on_list_created(self, group) -> None:
+        self._groups = sorted([*self._groups, (group.id, group.name)],
+                              key=lambda g: name_sort_key(g[1]))
+        self._fill_list_combo()
+        self._select_list(group.id)
+        self.reload()
+
+    def _select_list(self, group_id) -> None:
+        index = self.list_combo.findData(group_id) if group_id is not None else 0
+        self.list_combo.setCurrentIndex(max(index, 0))
         self._list_choice = self.list_combo.currentData()
-
-    def _reset_list_choice(self) -> None:
-        self.list_combo.setCurrentIndex(0)  # "No list"
-        self._list_choice = None
-
-    def _load_groups(self) -> None:
-        """One batched load of the groups and who is in them, for the List column,
-        the List dropdown and the right-click menu."""
-        try:
-            self._set_groups(*repo.group_memberships())
-        except Exception:
-            pass  # keep the previous groups; they just won't update this time
 
     def _set_groups(self, groups, group_ids) -> None:
         names = dict(groups)
@@ -594,7 +640,7 @@ class MainWindow(QMainWindow):
         else:
             self._filters[col] = allowed
         self.table.horizontalHeader().set_active_columns(self._filters)
-        self.reload()
+        self._render()
 
     # --- sorting -----------------------------------------------------------
 
@@ -645,7 +691,7 @@ class MainWindow(QMainWindow):
         else:
             self._sort_column = None  # third click → back to manual order
         self._apply_sort_indicator()
-        self.reload()
+        self._render()
         self._save_layout()
 
     @staticmethod
@@ -674,7 +720,7 @@ class MainWindow(QMainWindow):
         header_item = self.table.horizontalHeaderItem(COL_CHANGE)
         if header_item is not None:
             header_item.setText(self._change_header_text())
-        self.reload()  # re-sorts too, if sorted by Change
+        self._render()  # re-sorts too, if sorted by Change
 
     def _sort_by_change(self, order) -> None:
         if order is None:
@@ -682,7 +728,7 @@ class MainWindow(QMainWindow):
         else:
             self._sort_column, self._sort_order = COL_CHANGE, order
         self._apply_sort_indicator()
-        self.reload()
+        self._render()
         self._save_layout()
 
     def _apply_sort_indicator(self) -> None:
@@ -759,21 +805,17 @@ class MainWindow(QMainWindow):
         checked_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.setItem(row, COL_CHECKED, checked_item)
 
-    def _update_row(self, product_id, product=None) -> None:
-        """Refresh just one row's value cells in place (no full reload), so the
-        scroll position and focus aren't disturbed by a single-row refresh.
-        `product` is the freshly saved product, if the caller has it."""
-        row = self._row_for_product.get(product_id)
-        if product is None and row is not None:
-            product = repo.get_product(product_id)
-        if row is None or product is None:
-            self.reload()  # fallback: product not currently shown
-            return
-        self._fill_value_cells(row, product)
+    def _update_row(self, product) -> None:
+        """Refresh just one row's value cells in place (no full rebuild), so the
+        scroll position and focus aren't disturbed by a single-row refresh."""
+        row = self._row_for_product.get(product.id)
+        if row is None:
+            self._render()  # not shown: its new values may match the filter now
+        else:
+            self._fill_value_cells(row, product)
 
-    def _append_row(self, product) -> None:
-        row = self.table.rowCount()
-        self.table.insertRow(row)
+    def _fill_row(self, row: int, product) -> None:
+        """Build every cell of an existing table row for this product."""
         self._row_for_product[product.id] = row  # for in-place single-row updates
 
         num_item = QTableWidgetItem(str(row + 1))  # 1-based display position
@@ -803,7 +845,7 @@ class MainWindow(QMainWindow):
         name_item = QTableWidgetItem(product.name or product.url)
         name_item.setToolTip(f"Open: {product.url}")
         name_item.setData(Qt.ItemDataRole.UserRole, product.url)
-        name_item.setForeground(link_color())  # theme-harmonized link color
+        name_item.setForeground(self._link_color)  # theme-harmonized link color
         link_font = name_item.font()
         link_font.setUnderline(True)
         name_item.setFont(link_font)
@@ -854,11 +896,12 @@ class MainWindow(QMainWindow):
                     and product.prev_price > target)
 
     def _record_scrape_error(self, product_id, message) -> None:
-        """Persist a failed scrape (so the ✗ survives reload) and show it now."""
-        try:
-            repo.set_scrape_status(product_id, False, message)
-        except Exception:
-            pass  # a write blip must not break the refresh loop
+        """Persist a failed scrape (so the ✗ survives a reload) and show it now."""
+        db.run(lambda: repo.set_scrape_status(product_id, False, message),
+               error=lambda exc: None)  # a write blip must not break the refresh
+        product = self._product(product_id)
+        if product is not None:
+            product.last_scrape_ok, product.last_error = False, message
         self._set_row_status(product_id, "error", message)
 
     def _render_persisted_status(self, product) -> None:
@@ -944,24 +987,45 @@ class MainWindow(QMainWindow):
 
     def _move(self, product_id: int, delta: int) -> None:
         # Reorder against the order currently shown (which may be sorted).
-        displayed = self._sort_products(repo.list_products())
-        ids = [p.id for p in displayed]
-        if product_id not in ids:
+        products = list(self._sort_products(self._last_products))
+        moved = self._product(product_id)
+        if moved is None:
             return
         # Step over the neighbor on screen: a filter may hide rows in between.
-        visible = [p.id for p in displayed if p.id == product_id or self._passes_filters(p)]
-        j = visible.index(product_id) + delta
+        visible = [p for p in products if p is moved or self._passes_filters(p)]
+        j = visible.index(moved) + delta
         if j < 0 or j >= len(visible):
             return  # already at the edge
-        ids.remove(product_id)
-        ids.insert(ids.index(visible[j]) + (1 if delta > 0 else 0), product_id)
-        repo.reorder_products(ids)
+        products.remove(moved)
+        products.insert(products.index(visible[j]) + (1 if delta > 0 else 0), moved)
+        # Show the new order right away and save it behind the scenes.
+        self._last_products = products
+        ids = [p.id for p in products]
+        db.run(lambda: repo.reorder_products(ids), what="save the new order", owner=self)
+        if db.is_pending("reload"):
+            self.reload()  # that one was read before this move
+        if self._sort_column is None and self._row_for_product.keys() >= {
+                product_id, visible[j].id}:
+            self._swap_rows(moved, visible[j])
+            return
         # A manual move commits to manual ordering so the change is visible.
-        if self._sort_column is not None:
-            self._sort_column = None
-            self._apply_sort_indicator()
-        self.reload()
+        self._sort_column = None
+        self._apply_sort_indicator()
+        self._render()
         self._save_layout()
+
+    def _swap_rows(self, product, other) -> None:
+        """Exchange two rows on screen without rebuilding the table."""
+        scroll = self.table.verticalScrollBar().value()
+        self.table.clearSelection()  # as a rebuild would
+        rows = self._row_for_product[other.id], self._row_for_product[product.id]
+        for row, item in zip(rows, (product, other)):
+            self._fill_row(row, item)
+            if item.id in self._single_active:
+                self._set_row_status(item.id, "refreshing")
+        # The clicked arrow was replaced; don't let the focus change scroll the view.
+        self.table.verticalScrollBar().setValue(scroll)
+        QTimer.singleShot(0, lambda: self.table.verticalScrollBar().setValue(scroll))
 
     # --- add / refresh (async scraping) ------------------------------------
 
@@ -975,70 +1039,100 @@ class MainWindow(QMainWindow):
         return f"{host}{parsed.path.rstrip('/')}"
 
     def _add_product(self) -> None:
-        if not self._ready():
+        if not self._ready() or self._adding:
             return
         url = self.url_input.text().strip()
         if not url:
             QMessageBox.information(self, "Add product", "Please paste a product URL.")
             return
+        group_id = self.list_combo.currentData()
+        self._add_target_group = group_id if isinstance(group_id, int) else None
+        self._set_adding(True)
+        self.statusBar().showMessage("Checking your list…")
+        # Ask the store rather than trust the list in memory: the product may have
+        # been added on another computer.
+        db.run(repo.list_products, partial(self._add_if_new, url),
+               self._on_add_check_failed, owner=self)
+
+    def _set_adding(self, adding: bool) -> None:
+        self._adding = adding
+        self.add_button.setEnabled(not adding)
+
+    def _on_add_check_failed(self, exc) -> None:
+        self._set_adding(False)
+        self.statusBar().showMessage("Add failed — connection problem")
+        QMessageBox.warning(
+            self, "Connection problem",
+            "Couldn't reach the server to check your list just now.\n"
+            "Please try again in a moment.\n\n"
+            f"({exc})",
+        )
+
+    def _add_if_new(self, url, existing) -> None:
         # Reject duplicates up front (compare the canonical, query-stripped URL;
         # normalize first so Amazon /dp vs /gp forms of the same item also match).
         adapter = get_adapter(url)
-        normalized = adapter.normalize_url(url) if adapter else url
-        target = self._canonical_url(normalized)
-        try:
-            existing = repo.list_products()
-        except Exception as exc:
-            QMessageBox.warning(
-                self, "Connection problem",
-                "Couldn't reach the server to check your list just now.\n"
-                "Please try again in a moment.\n\n"
-                f"({exc})",
-            )
-            self.statusBar().showMessage("Add failed — connection problem")
-            return
+        target = self._canonical_url(adapter.normalize_url(url) if adapter else url)
         if any(self._canonical_url(p.url) == target for p in existing):
+            self._set_adding(False)
+            self.statusBar().showMessage("Already on your list")
             QMessageBox.warning(
                 self, "Already on your list",
                 "The product you are trying to add already exists on your list.",
             )
             return
-        self.add_button.setEnabled(False)
-        target = self.list_combo.currentData()
-        self._add_target_group = target if isinstance(target, int) else None
         self.statusBar().showMessage("Fetching product…")
         self._start_task(url, key="__add__", on_finished=self._on_added, cancellable=False)
 
     def _on_added(self, _key, data) -> None:
-        self.add_button.setEnabled(True)
         if not data.ok:
-            QMessageBox.warning(self, "Could not add product", data.error or "Unknown error.")
+            self._set_adding(False)
             self.statusBar().showMessage("Add failed")
+            QMessageBox.warning(self, "Could not add product", data.error or "Unknown error.")
             return
-        product = repo.add_product(data.url, data.name, data.price, data.currency,
-                                   data.stock, image_url=data.image_url)
-        list_name = None
-        group_id = getattr(self, "_add_target_group", None)
-        if group_id is not None:
-            try:
-                repo.add_to_group(group_id, product.id)  # no-op if already a member
-                list_name = self.list_combo.itemText(self.list_combo.findData(group_id))
-            except Exception as exc:
-                QMessageBox.warning(self, "Add to list",
-                                    f"The product was added, but not to the list:\n{exc}")
+        group_id = self._add_target_group
+
+        def save():
+            product = repo.add_product(data.url, data.name, data.price, data.currency,
+                                       data.stock, image_url=data.image_url)
+            group_error = None
+            if group_id is not None:
+                try:
+                    repo.add_to_group(group_id, product.id)  # no-op if already a member
+                except Exception as exc:
+                    group_error = exc
+            return product, group_error
+
+        db.run(save, partial(self._on_add_saved, group_id), self._on_add_save_failed, owner=self)
+
+    def _on_add_save_failed(self, exc) -> None:
+        self._set_adding(False)
+        self.statusBar().showMessage("Add failed")
+        QMessageBox.warning(self, "Could not add product", str(exc))
+
+    def _on_add_saved(self, group_id, result) -> None:
+        product, group_error = result
+        self._set_adding(False)
         self.url_input.clear()
+        list_name = dict(self._groups).get(group_id) if group_error is None else None
         # Next product starts at "No list" (unless another list was already picked
         # for it while this one was being fetched).
         if self.list_combo.currentData() == group_id:
-            self._reset_list_choice()
-        self.reload()
-        suffix = f" → {list_name}" if list_name else ""
-        if product.id not in self._row_for_product:
-            suffix += " (hidden by the current filter)"
-        if getattr(product, "revived", False):
-            self.statusBar().showMessage(f"Restored: {data.name} — price history reattached{suffix}")
-        else:
-            self.statusBar().showMessage(f"Added: {data.name}{suffix}")
+            self._select_list(None)
+
+        def message():
+            text = (f"Restored: {product.name} — price history reattached"
+                    if getattr(product, "revived", False) else f"Added: {product.name}")
+            if list_name:
+                text += f" → {list_name}"
+            if product.id not in self._row_for_product:
+                text += " (hidden by the current filter)"
+            return text
+
+        self.reload(message)
+        if group_error is not None:
+            QMessageBox.warning(self, "Add to list",
+                                f"The product was added, but not to the list:\n{group_error}")
 
     def _refresh_all(self) -> None:
         """Manual refresh: re-scrape all, log a history point, and notify
@@ -1051,61 +1145,75 @@ class MainWindow(QMainWindow):
         if self._is_refreshing():
             return
         wanted = set(product_ids)
-        products = [p for p in repo.list_products() if p.id in wanted]
+        products = [p for p in self._last_products if p.id in wanted]
         self._run_refresh(snapshot=True, notify=True, products=products)
 
     def _refresh_one(self, product_id) -> None:
         """Re-scrape a single product without touching the rest of the table."""
         if self._pending_refresh > 0 or product_id in self._single_active:
             return  # a batch is running, or this row is already refreshing
-        product = repo.get_product(product_id)
-        if product is None:
-            return
         # NOTE: don't disable this row's button — it currently has keyboard focus
         # (the user just clicked it), and disabling a focused widget makes Qt move
         # focus elsewhere, scrolling the table away. Re-clicks are already blocked
         # by the _single_active gate above, and the "⟳" status shows it's busy.
-        self._single_active.add(product_id)
+        self._with_product(product_id, self._start_single_refresh)
+
+    def _start_single_refresh(self, product) -> None:
+        if self._pending_refresh > 0 or product.id in self._single_active:
+            return  # something started while the product was looked up
+        self._single_active.add(product.id)
         self._update_refresh_ui()
-        self._set_row_status(product_id, "refreshing")
+        self._set_row_status(product.id, "refreshing")
         self.statusBar().showMessage(f"Refreshing {product.name or product.url}…")
-        self._start_task(product.url, key=product_id, on_finished=self._on_one_refreshed)
+        self._start_task(product.url, key=product.id, on_finished=self._on_one_refreshed)
 
     def _on_one_refreshed(self, product_id, data) -> None:
+        if not data.ok:
+            self._on_one_failed(self._refresh_gen, product_id, data.error or "Scrape failed")
+            return
+
+        def save():
+            saved = self._persist_scrape(product_id, data, snapshot=True)
+            try:
+                trend = load_trend(product_id)  # it gained a history point
+            except Exception:
+                trend = None
+            return saved, trend
+
+        db.run(save, partial(self._on_one_saved, self._refresh_gen, product_id),
+               lambda exc, gen=self._refresh_gen: self._on_one_failed(gen, product_id, str(exc)),
+               owner=self)
+
+    def _on_one_failed(self, gen, product_id, message) -> None:
+        if gen != self._refresh_gen:
+            return  # stopped meanwhile
         self._single_active.discard(product_id)
         self._update_refresh_ui()
-        ok, message, hit = data.ok, None, None
-        product = None
-        events = []
-        if data.ok:
-            try:
-                product, changed, back, target_hit = self._persist_scrape(
-                    product_id, data, snapshot=True
-                )
-                if changed:
-                    events.append(self._make_event(product, back))
-                if target_hit:
-                    hit = self._target_hit_record(product)
-            except Exception as exc:
-                ok, message = False, str(exc)
-        else:
-            message = data.error or "Scrape failed"
-        # Update only this row in place (no full reload) so the scroll position
+        self._record_scrape_error(product_id, message)
+        self.statusBar().showMessage(f"Refresh failed: {message}")
+
+    def _on_one_saved(self, gen, product_id, result) -> None:
+        (product, changed, back, target_hit), trend = result
+        if gen != self._refresh_gen:
+            return  # stopped meanwhile; the Stop's reload shows what was saved
+        self._single_active.discard(product_id)
+        self._update_refresh_ui()
+        if product is None:
+            self.reload("That product no longer exists")
+            return
+        # Update only this row in place (no full rebuild) so the scroll position
         # and focus stay put, then set the indicator.
-        if product is not None:
-            self._recompute_trend(product_id)  # it gained a history point
-        self._update_row(product_id, product)
+        if trend is not None:
+            self._trend_cache[product_id] = trend
+        self._cache_product(product)
+        self._update_row(product)
+        self._set_row_status(product_id, "ok")
         self._refresh_cart_if_open()   # reflect the new price in an open cart
         self._refresh_group_if_open()  # …and in an open group view
-        if ok:
-            self._set_row_status(product_id, "ok")
-            self.statusBar().showMessage("Refresh complete")
-            if hit is not None:
-                self._notify_target_hits([hit])
-            self._log_notifications(events, [hit] if hit is not None else [])
-        else:
-            self._record_scrape_error(product_id, message)
-            self.statusBar().showMessage(f"Refresh failed: {message}")
+        self.statusBar().showMessage("Refresh complete")
+        hits = [self._target_hit_record(product)] if target_hit else []
+        self._notify_target_hits(hits)
+        self._log_notifications([self._make_event(product, back)] if changed else [], hits)
 
     def _auto_refresh(self) -> None:
         """5-minute timer: re-scrape all, update display, notify on changes."""
@@ -1125,7 +1233,7 @@ class MainWindow(QMainWindow):
         if self._pending_refresh > 0:
             return  # a batch is already running
         if products is None:
-            products = repo.list_products()
+            products = self._last_products
         if not products:
             return
         self._refresh_snapshot = snapshot
@@ -1156,19 +1264,45 @@ class MainWindow(QMainWindow):
         return prev_level == OUT_OF_STOCK and new_level is not None and new_level > OUT_OF_STOCK
 
     def _on_refreshed(self, product_id, data) -> None:
-        if data.ok:
-            try:
-                self._apply_refresh_result(product_id, data)  # persists last_scrape_ok=True
-                self._set_row_status(product_id, "ok")
-            except Exception as exc:
-                # A network/DB blip on one product must not break the batch.
-                self._record_scrape_error(product_id, str(exc))
-                self._note_failure(product_id, data.url, str(exc))
-                self.statusBar().showMessage(f"Could not save update: {exc}")
-        else:
-            message = data.error or "Scrape failed"
-            self._record_scrape_error(product_id, message)
-            self._note_failure(product_id, data.url, message)
+        if not data.ok:
+            self._on_batch_failed(self._refresh_gen, product_id, data.url,
+                                  data.error or "Scrape failed")
+            return
+        gen = self._refresh_gen
+        self._saving += 1
+        db.run(partial(self._persist_scrape, product_id, data, snapshot=self._refresh_snapshot),
+               partial(self._on_batch_saved, gen, product_id),
+               # A network/DB blip on one product must not break the batch.
+               partial(self._on_batch_save_failed, gen, product_id, data.url),
+               owner=self)
+
+    def _on_batch_saved(self, gen, product_id, saved) -> None:
+        if gen != self._refresh_gen:
+            return  # stopped meanwhile; the Stop's reload shows what was saved
+        self._saving -= 1
+        product, changed, back, target_hit = saved
+        if product is not None:
+            self._cache_product(product)
+            if target_hit:
+                self._target_hits.append(self._target_hit_record(product))
+            if changed:
+                self._refresh_events.append(self._make_event(product, back))
+        self._set_row_status(product_id, "ok")
+        self._batch_step()
+
+    def _on_batch_save_failed(self, gen, product_id, url, exc) -> None:
+        if gen == self._refresh_gen:
+            self._saving -= 1
+            self._on_batch_failed(gen, product_id, url, str(exc))
+
+    def _on_batch_failed(self, gen, product_id, url, message) -> None:
+        if gen != self._refresh_gen:
+            return
+        self._record_scrape_error(product_id, message)
+        self._note_failure(product_id, url, message)
+        self._batch_step()
+
+    def _batch_step(self) -> None:
         self._pending_refresh -= 1
         done = self._refresh_total - self._pending_refresh
         self.statusBar().showMessage(f"Refreshing {done}/{self._refresh_total}…")
@@ -1177,7 +1311,7 @@ class MainWindow(QMainWindow):
             self._finalize_refresh()
 
     def _guard_price(self, current, price):
-        """Hold a suspicious price jump until a second consecutive scan confirms
+        """(Worker thread.) Hold a suspicious price jump until a second consecutive scan confirms
         it, so a one-off bad scrape (e.g. a recommended product's price picked up
         by mistake) never gets written to history. `current` is the stored
         product. Returns the price to save, or None to keep the last known price."""
@@ -1211,7 +1345,8 @@ class MainWindow(QMainWindow):
     def _persist_scrape(self, product_id, data, *, snapshot: bool):
         """Apply one scrape result to the store and log history when warranted.
 
-        Shared by the batch refresh and the per-row refresh. Returns
+        Runs on the database thread. Shared by the batch refresh and the per-row
+        refresh. Returns
         ``(product, changed, back_in_stock, target_hit)`` or ``(None, False,
         False, False)``.
         """
@@ -1268,17 +1403,6 @@ class MainWindow(QMainWindow):
             "last_stock": product.last_stock,
             "back_in_stock": back,
         }
-
-    def _apply_refresh_result(self, product_id, data) -> None:
-        product, changed, back, target_hit = self._persist_scrape(
-            product_id, data, snapshot=self._refresh_snapshot
-        )
-        if product is None:
-            return
-        if target_hit:
-            self._target_hits.append(self._target_hit_record(product))
-        if changed:
-            self._refresh_events.append(self._make_event(product, back))
 
     @staticmethod
     def _site_name(url: str) -> str:
@@ -1399,9 +1523,6 @@ class MainWindow(QMainWindow):
 
     def _finalize_refresh(self) -> None:
         self._update_refresh_ui()  # back to Refresh All
-        self._recompute_trends()  # new history points may change the trends
-        self._recompute_period_prices()
-        self.reload()
         self._refresh_cart_if_open()   # reflect new prices in an open cart
         self._refresh_group_if_open()  # …and in an open group view
 
@@ -1411,9 +1532,9 @@ class MainWindow(QMainWindow):
         self._notify_target_hits(self._target_hits)
         self._log_notifications(self._refresh_events, self._target_hits)
         self._notify_refresh_summary()  # x/y fetched + failed URLs (only if any failed)
-        self.statusBar().showMessage(
-            f"Refresh complete — {total} change(s) detected" if total else "Refresh complete"
-        )
+        self.reload(f"Refresh complete — {total} change(s) detected" if total
+                    else "Refresh complete")
+        self._load_extras()  # new history points may change Trend / Change
 
         # Startup report window: only for the launch batch, only if changes.
         if self._refresh_report and self._refresh_events:
@@ -1498,11 +1619,14 @@ class MainWindow(QMainWindow):
             on_delete=self._delete_product,
             on_refresh=self._refresh_one,
             on_edit=self._edit_product,
+            get_groups=lambda pid: (self._groups, set(self._group_ids.get(pid, ()))),
+            on_add_to_group=self._add_to_group,
+            on_new_group=self._add_to_new_group,
+            on_add_to_cart=self._add_to_cart,
             parent=self,
         ).exec()
         self._notif_log.mark_all_read()  # opening = seen
         self._update_bell()
-        self.reload()  # products may have been added to groups there (List column)
 
     def _notification_row(self, entry) -> dict:
         ts = entry.get("ts")
@@ -1524,16 +1648,25 @@ class MainWindow(QMainWindow):
 
     def _take_snapshot(self) -> None:
         """Hourly timer: log current price/stock to history without re-scraping."""
-        self._persist_session()  # keep the saved token fresh as it rotates
+        self._save_session_later()  # keep the saved token fresh as it rotates
         if not self._ready(quiet=True):
             return
-        products = repo.list_products()
-        if products:
+
+        def save():
+            products = repo.list_products()
             repo.record_price_snapshots(products)
-            self.statusBar().showMessage(f"Logged hourly snapshot for {len(products)} product(s)")
+            return len(products)
+
+        db.run(save, lambda count: self.statusBar().showMessage(
+            f"Logged hourly snapshot for {count} product(s)") if count else None, owner=self)
+
+    def _save_session_later(self) -> None:
+        if auth.is_logged_in():
+            db.run(self._persist_session)
 
     def _persist_session(self) -> None:
-        """Re-save the current (possibly rotated) Supabase refresh token, so a
+        """(Worker thread: reading the token can contact the server.)
+        Re-save the current (possibly rotated) Supabase refresh token, so a
         long-running session doesn't leave a stale token that forces a re-login
         on the next launch. No-op if "remember me" isn't active."""
         try:
@@ -1610,7 +1743,9 @@ class MainWindow(QMainWindow):
         if not self._is_refreshing():
             return
         batch = self._pending_refresh > 0
-        done = self._refresh_total - self._pending_refresh if batch else 0
+        # Results waiting to be saved count as done: Stop doesn't discard them.
+        done = self._refresh_total - self._pending_refresh + self._saving if batch else 0
+        self._saving = 0
         total = self._refresh_total if batch else 0
 
         self._refresh_gen += 1  # results from before this point are ignored
@@ -1625,13 +1760,12 @@ class MainWindow(QMainWindow):
         self._pending_refresh = 0
         self._single_active.clear()
         self._refresh_events, self._target_hits, self._refresh_failures = [], [], []
-        self.reload()  # ⟳ → stored ✓/✗, row Refresh buttons re-enabled
         self._refresh_cart_if_open()   # show what was saved before the Stop
         self._refresh_group_if_open()
         self._update_refresh_ui()
-        self.statusBar().showMessage(
-            f"Refresh stopped — {done}/{total} product(s) updated" if batch else "Refresh stopped"
-        )
+        # ⟳ → stored ✓/✗, row Refresh buttons re-enabled
+        self.reload(f"Refresh stopped — {done}/{total} product(s) updated" if batch
+                    else "Refresh stopped")
 
     def _discard_task(self, task, *_args) -> None:
         if task in self._tasks:
@@ -1794,7 +1928,8 @@ class MainWindow(QMainWindow):
     def _quit(self) -> None:
         self._really_quit = True
         self._save_layout()
-        self._persist_session()  # persist the latest token so next launch restores
+        self._save_session_later()  # so the next launch restores; main.py waits for it
+        self.hide()  # pending saves may take a moment to finish
         if self.tray_icon is not None:
             self.tray_icon.hide()
         QApplication.instance().quit()
@@ -1885,13 +2020,12 @@ class MainWindow(QMainWindow):
     def _populate_groups_menu(self) -> None:
         """Rebuild the Groups menu: a row per group (opens it), then Manage…"""
         self._groups_menu.clear()
-        groups = repo.list_groups()
-        for group in groups:
+        counts = Counter(gid for ids in self._group_ids.values() for gid in ids)
+        for group_id, name in self._groups:
             self._groups_menu.addAction(
-                f"{group.name}  ({group.member_count})",
-                partial(self._open_group, group.id, group.name),
+                f"{name}  ({counts[group_id]})", partial(self._open_group, group_id, name),
             )
-        if groups:
+        if self._groups:
             self._groups_menu.addSeparator()
         self._groups_menu.addAction("Manage groups…", self._open_groups)
 
@@ -1930,7 +2064,7 @@ class MainWindow(QMainWindow):
 
     def _populate_cart_menu(self) -> None:
         self._cart_menu.clear()
-        count = repo.cart_count()
+        count = sum(p.id in self._cart_ids for p in self._last_products)
         self._cart_menu.addAction(f"Open cart  ({count})", self._open_cart)
         self._cart_menu.addSeparator()
         clear = self._cart_menu.addAction("Clear cart", self._clear_cart)
@@ -1968,16 +2102,29 @@ class MainWindow(QMainWindow):
             "Remove all items from the cart? The products themselves stay tracked.",
         )
         if confirm == QMessageBox.StandardButton.Yes:
-            repo.clear_cart()
-            self.statusBar().showMessage("Cart cleared")
+            db.run(repo.clear_cart, what="clear the cart", owner=self)
+            self.reload("Cart cleared")
 
     def _add_to_cart(self, product_id) -> None:
-        added = repo.add_to_cart(product_id)
-        self.statusBar().showMessage("Added to cart" if added else "Already in cart")
+        self._cart_ids.add(product_id)  # so the menu and cart count follow at once
+        db.run(lambda: repo.add_to_cart(product_id),
+               lambda added: self.statusBar().showMessage(
+                   "Added to cart" if added else "Already in cart"),
+               what="add to the cart", owner=self)
+        self._redo_pending_reload()
 
     def _remove_from_cart(self, product_id) -> None:
-        repo.remove_from_cart(product_id)
-        self.statusBar().showMessage("Removed from cart")
+        self._cart_ids.discard(product_id)
+        db.run(lambda: repo.remove_from_cart(product_id),
+               lambda _removed: self.statusBar().showMessage("Removed from cart"),
+               what="remove from the cart", owner=self)
+        self._redo_pending_reload()
+
+    def _redo_pending_reload(self) -> None:
+        """After changing the lists in memory and submitting the write: a reload
+        already on its way was read before it and would undo the change on screen."""
+        if db.is_pending("reload"):
+            self.reload()
 
     # --- discovery: search the product on Google (Phase 35) ---------------
 
@@ -1987,10 +2134,7 @@ class MainWindow(QMainWindow):
     def _search_google(self, product_id) -> None:
         """Open a Google search for the product so the user can find it (in
         stock / cheaper) on other sites — robust, instant, no scraping."""
-        product = repo.get_product(product_id)
-        if product is None:
-            return
-        self._open_google(product.name or product.url)
+        self._with_product(product_id, lambda p: self._open_google(p.name or p.url))
 
     def _show_row_menu(self, pos) -> None:
         row = self.table.rowAt(pos.y())
@@ -1999,7 +2143,7 @@ class MainWindow(QMainWindow):
         product_id = next((pid for pid, r in self._row_for_product.items() if r == row), None)
         if product_id is None:
             return
-        # Kept current by reload(), so the menu opens without waiting for them.
+        # Kept current by reload(), so the menu opens at once.
         groups = self._groups
         current = set(self._group_ids.get(product_id, ()))
 
@@ -2013,7 +2157,7 @@ class MainWindow(QMainWindow):
             for term in suggestions:
                 sug_menu.addAction(f"Search: {term}", partial(self._open_google, term))
         menu.addSeparator()
-        if repo.is_in_cart(product_id):
+        if product_id in self._cart_ids:
             menu.addAction("Remove from cart", partial(self._remove_from_cart, product_id))
         else:
             menu.addAction("Add to cart", partial(self._add_to_cart, product_id))
@@ -2039,27 +2183,27 @@ class MainWindow(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _add_to_group(self, group_id, product_id) -> None:
-        repo.add_to_group(group_id, product_id)
-        self.reload()  # List column
-        self.statusBar().showMessage("Added to group")
+        db.run(lambda: repo.add_to_group(group_id, product_id),
+               what="add to the group", owner=self)
+        self.reload("Added to group")  # List column
 
-    def _add_to_new_group(self, product_id) -> None:
-        name, ok = QInputDialog.getText(self, "New group", "Group name:")
-        if ok and name.strip():
-            group = repo.create_group(name.strip())
-            repo.add_to_group(group.id, product_id)
-            self.reload()  # List column
-            self.statusBar().showMessage(f"Added to new group '{name.strip()}'")
+    def _add_to_new_group(self, product_id, parent=None) -> None:
+        name, ok = QInputDialog.getText(parent or self, "New group", "Group name:")
+        name = name.strip()
+        if ok and name:
+            db.run(lambda: repo.add_to_group(repo.create_group(name).id, product_id),
+                   what="create the group", owner=self)
+            self.reload(f"Added to new group '{name}'")  # List column
 
     def _remove_from_group(self, group_id, product_id) -> None:
-        repo.remove_from_group(group_id, product_id)
-        self.reload()  # List column
-        self.statusBar().showMessage("Removed from group")
+        db.run(lambda: repo.remove_from_group(group_id, product_id),
+               what="remove from the group", owner=self)
+        self.reload("Removed from group")  # List column
 
     def _open_settings(self) -> None:
         SettingsDialog(self).exec()
         # Theme may have changed — rebuild rows so the link color follows it.
-        self.reload()
+        self._render()
         # Name may have changed — refresh the banner.
         name = auth.current_display_name()
         self.user_label.setText(f"Signed in as {name}" if name else "")
@@ -2107,29 +2251,36 @@ class MainWindow(QMainWindow):
 
     def _show_graph(self, product_id: int, parent=None) -> None:
         """`parent` lets another window (e.g. the cart) host the graph on top."""
-        product = repo.get_product(product_id)
-        if product is not None:
-            GraphDialog(product, parent=parent or self).exec()
+        self._with_product(product_id, lambda p: GraphDialog(p, parent=parent or self).exec())
 
     def _edit_product(self, product_id: int, parent=None) -> None:
         """Edit name / URL / target price. `parent` lets another window (e.g. the
         group view) host the dialog so it opens on top of it, not behind."""
-        product = repo.get_product(product_id)
-        if product is None:
+        self._with_product(product_id, lambda p: self._edit(p, parent or self))
+
+    def _edit(self, product, parent) -> None:
+        old_target = getattr(product, "target_price", None)
+        dialog = EditProductDialog(product.name or "", product.url, old_target, parent=parent)
+        if dialog.exec() != EditProductDialog.DialogCode.Accepted:
             return
-        dialog = EditProductDialog(
-            product.name or "", product.url, getattr(product, "target_price", None),
-            parent=parent or self,
-        )
-        if dialog.exec() == EditProductDialog.DialogCode.Accepted:
-            name, url, target = dialog.values()
-            repo.update_product(product_id, name=name, url=url, target_price=target)
+        name, url, target = dialog.values()
+        # Send only what was edited: a refresh may have saved a newer name since.
+        changes = {}
+        if name and name != product.name:
+            changes["name"] = name
+        if url and url != product.url:
+            changes["url"] = url
+        if target != old_target:
+            changes["target_price"] = target
+        if changes:
+            db.run(lambda: repo.update_product(product.id, **changes),
+                   what="save the changes", owner=self)
             self.reload()
 
     def _delete_product(self, product_id: int) -> None:
-        product = repo.get_product(product_id)
-        if product is None:
-            return
+        self._with_product(product_id, self._confirm_delete)
+
+    def _confirm_delete(self, product) -> None:
         confirm = QMessageBox.question(
             self,
             "Remove product",
@@ -2137,13 +2288,14 @@ class MainWindow(QMainWindow):
             "Its price history is kept — re-adding the same link later restores it.",
         )
         if confirm == QMessageBox.StandardButton.Yes:
-            repo.delete_product(product_id)
+            db.run(lambda: repo.delete_product(product.id),
+                   what="remove the product", owner=self)
             self.reload()
 
     # --- export ------------------------------------------------------------
 
     def _export(self, fmt: str) -> None:
-        if not repo.list_products():
+        if not self._last_products:
             QMessageBox.information(self, "Export", "There are no products to export.")
             return
 
@@ -2166,9 +2318,21 @@ class MainWindow(QMainWindow):
         if not path:
             return
 
-        try:
-            rows = export_service.export_to_file(path, timescale)
-        except Exception as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
-            return
-        self.statusBar().showMessage(f"Exported {rows} row(s) to {path}")
+        self.export_to(path, timescale)
+
+    def export_to(self, path, timescale, announce: bool = False) -> None:
+        """Write the export in the background. `announce` also reports success in a
+        window (Settings covers the status bar)."""
+        def finished(rows):
+            text = f"Exported {rows} row(s) to {path}"
+            self.statusBar().showMessage(text)
+            if announce:
+                QMessageBox.information(QApplication.activeWindow() or self, "Exported", text)
+
+        def failed(exc):
+            self.statusBar().showMessage("Export failed")
+            QMessageBox.critical(QApplication.activeWindow() or self, "Export failed", str(exc))
+
+        self.statusBar().showMessage("Exporting…")
+        db.run(lambda: export_service.export_to_file(path, timescale, db.checkpoint),
+               finished, failed, owner=self, background=True)

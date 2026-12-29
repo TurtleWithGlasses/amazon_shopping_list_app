@@ -9,7 +9,7 @@ from .timescales import since_for
 _COLUMNS = ["product", "retailer", "url", "captured_at", "price", "currency", "stock"]
 
 
-def build_export_dataframe(since=None) -> pd.DataFrame:
+def build_export_dataframe(since=None, checkpoint=None) -> pd.DataFrame:
     """One row per (product, history point) within the timescale.
 
     Products with no history in range still contribute their current snapshot,
@@ -17,6 +17,8 @@ def build_export_dataframe(since=None) -> pd.DataFrame:
     """
     records = []
     for product in repo.list_products():
+        if checkpoint is not None:
+            checkpoint()  # one query per product: let more urgent calls go first
         history = repo.get_price_history(product.id, since=since)
         if history:
             for point in history:
@@ -42,10 +44,11 @@ def build_export_dataframe(since=None) -> pd.DataFrame:
     return pd.DataFrame(records, columns=_COLUMNS)
 
 
-def export_to_file(path: str, timescale_label: Optional[str] = None) -> int:
-    """Write the export to `path` (.xlsx → Excel, otherwise CSV). Returns row count."""
+def export_to_file(path: str, timescale_label: Optional[str] = None, checkpoint=None) -> int:
+    """Write the export to `path` (.xlsx → Excel, otherwise CSV). Returns row count.
+    `checkpoint` is called between products (see `DbWorker.checkpoint`)."""
     since = since_for(timescale_label) if timescale_label else None
-    df = build_export_dataframe(since)
+    df = build_export_dataframe(since, checkpoint)
     if path.lower().endswith((".xlsx", ".xls")):
         df.to_excel(path, index=False)
     else:

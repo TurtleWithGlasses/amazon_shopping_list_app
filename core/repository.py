@@ -263,8 +263,9 @@ def get_price_history(
         return list(session.scalars(stmt))
 
 
-def recent_history(since: datetime) -> dict:
-    """All price points since `since`, grouped by product id (one query).
+def recent_history(since: datetime, checkpoint=None) -> dict:
+    """All price points since `since`, grouped by product id (one query, so
+    `checkpoint` only matters to the cloud backend).
     Used to compute price trends without a per-product query (Phase 37)."""
     with session_scope() as session:
         stmt = (
@@ -488,29 +489,6 @@ def cart_products() -> List[Product]:
 
 
 def cart_product_ids() -> set:
-    """Set of product ids currently in the cart (active products only)."""
+    """Ids of the products in the cart."""
     with session_scope() as session:
-        stmt = (
-            select(CartItem.product_id)
-            .join(Product, Product.id == CartItem.product_id)
-            .where(Product.deleted_at.is_(None))
-        )
-        return set(session.scalars(stmt))
-
-
-def is_in_cart(product_id: int) -> bool:
-    with session_scope() as session:
-        return session.scalar(
-            select(CartItem.id).where(CartItem.product_id == product_id)
-        ) is not None
-
-
-def cart_count() -> int:
-    """Number of distinct active products in the cart (ignores soft-deleted)."""
-    with session_scope() as session:
-        stmt = (
-            select(func.count(CartItem.id))
-            .join(Product, Product.id == CartItem.product_id)
-            .where(Product.deleted_at.is_(None))
-        )
-        return session.scalar(stmt) or 0
+        return set(session.scalars(select(CartItem.product_id)))

@@ -1,5 +1,5 @@
 """Group comparison view (Phase 34): members side by side + combined price graph."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import partial
 
 import pyqtgraph as pg
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from core import datastore as repo
 from services.timescales import DEFAULT_TIMESCALE, TIMESCALE_LABELS, since_for
 from ui.change_cell import add_period_actions, change_header, change_item
+from ui.db_worker import db
 from ui.formatting import format_price
 from ui.graph_style import LINE_COLORS, style_plot
 from ui.image_cache import THUMB_SIZE, ImageLoader, thumbnail_label
@@ -33,6 +34,7 @@ from ui.logos import _domain_key, logo_pixmap
 from ui.theme import STOP_BUTTON_QSS, link_color
 from ui import ui_state
 
+_HISTORY_CHUNK = 8  # products whose history is loaded per background step
 _CHEAPEST = QColor("#2e9e44")  # green: the lowest-priced member
 
 # columns
@@ -65,7 +67,14 @@ class GroupViewDialog(QDialog):
         # Products unticked in the left column are left off the graph. Stored as
         # the *hidden* ids per group, so newly added products show by default.
         self._hidden = self._load_hidden()
-        self._history = {}  # (product_id, timescale) -> points; cleared on rebuild
+        self._closed = False
+        self.members = []
+        self._groups = []       # every group as (id, name), for "Move to group"
+        # Price history, loaded in the background a few products at a time:
+        self._points = {}       # product id -> [(timestamp, price)], oldest first
+        self._points_since = None  # how far back _points goes (0 = all of it)
+        self._history_run = 0   # bumped to abandon a load that is still going
+        self._history_note = ""  # shown in place of the graph until it's loaded
         # graph window; remembered between sessions and kept across rebuilds
         self._timescale = ui_state.value("group_view/timescale", DEFAULT_TIMESCALE)
         if self._timescale not in TIMESCALE_LABELS:
@@ -74,6 +83,7 @@ class GroupViewDialog(QDialog):
         self.resize(920, 680)
         ui_state.restore_geometry(self, "group_view")  # last size / position
         self._layout = QVBoxLayout(self)
+        self._layout.addWidget(QLabel("Loading…"))
         self._populate()
 
     def reload_view(self) -> None:
@@ -81,8 +91,30 @@ class GroupViewDialog(QDialog):
         self._populate()
 
     def _populate(self) -> None:
-        """(Re)build the members table + graph from the current group membership.
-        Called on open and again after a product is deleted from the group."""
+        """Load the group's members, then rebuild the table + graph. Called on open
+        and after anything changed (it sees writes submitted before it)."""
+        group_id = self.group_id
+        db.run(lambda: (repo.group_members(group_id), repo.group_memberships()[0]),
+               self._on_members, self._on_members_failed,
+               key=("group_view", id(self)), owner=self)
+
+    def _on_members_failed(self, exc) -> None:
+        self._history_run += 1
+        self._clear()
+        self._layout.addWidget(QLabel(f"Couldn't load this group: {exc}"))
+
+    def _on_members(self, result) -> None:
+        if self._closed:
+            return
+        members, self._groups = result
+        # Cheapest first (products without a price sort to the bottom).
+        members.sort(key=lambda m: (m.last_price is None, m.last_price or 0.0))
+        self.members = members
+        self._points = {}  # data may have changed (e.g. a refresh landed)
+        self._load_history()  # before building, so the graph starts as "Loading…"
+        self._build()
+
+    def _clear(self) -> None:
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget()
@@ -92,11 +124,10 @@ class GroupViewDialog(QDialog):
                 self._clear_layout(item.layout())
         self.refresh_button = None
 
-        self._history = {}  # data may have changed (e.g. a refresh landed)
-        members = repo.group_members(self.group_id)
-        # Cheapest first (products without a price sort to the bottom).
-        members.sort(key=lambda m: (m.last_price is None, m.last_price or 0.0))
-        self.members = members
+    def _build(self) -> None:
+        """(Re)build the members table + graph from what is loaded."""
+        self._clear()
+        members = self.members
         # One color per member (in this sorted order) — shared by the row swatch
         # and the graph line so they're easy to match.
         self._colors = {m.id: LINE_COLORS[i % len(LINE_COLORS)]
@@ -192,7 +223,6 @@ class GroupViewDialog(QDialog):
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         table.customContextMenuRequested.connect(self._show_row_menu)
 
-        since30 = datetime.now(timezone.utc) - timedelta(days=30)
         for product in self.members:
             row = table.rowCount()
             table.insertRow(row)
@@ -233,8 +263,7 @@ class GroupViewDialog(QDialog):
             table.setItem(row, _COL_PRICE, price_item)
             table.setItem(row, _COL_CHANGE, change_item(product))
 
-            low = self._thirty_day_low(product.id, since30)
-            low_item = QTableWidgetItem(format_price(low, product.currency) if low is not None else "—")
+            low_item = QTableWidgetItem(self._low_text(product))
             low_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             table.setItem(row, _COL_LOW, low_item)
         ui_state.remember_header(table.horizontalHeader(), "group_view")  # column widths
@@ -260,7 +289,7 @@ class GroupViewDialog(QDialog):
         """The main window applies it everywhere (saved, main table + cart follow);
         then rebuild this view with the new values and header."""
         self._on_period(key)
-        self._populate()
+        self._build()
 
     def _open_link(self, row: int, col: int) -> None:
         if col != _COL_NAME:
@@ -281,9 +310,9 @@ class GroupViewDialog(QDialog):
 
         # Move to another group (or a new one).
         move_menu = menu.addMenu("Move to group")
-        others = [g for g in repo.list_groups() if g.id != self.group_id]
-        for group in others:
-            move_menu.addAction(group.name, partial(self._move, product, group.id))
+        others = [g for g in self._groups if g[0] != self.group_id]
+        for group_id, name in others:
+            move_menu.addAction(name, partial(self._move, product, group_id))
         if others:
             move_menu.addSeparator()
         move_menu.addAction("New group…", partial(self._move_to_new, product))
@@ -312,25 +341,35 @@ class GroupViewDialog(QDialog):
     def _remove_from_group(self, product) -> None:
         """Take the product out of this group only (it stays tracked, in the main
         list, in any other groups, and in the cart)."""
-        repo.remove_from_group(self.group_id, product.id)
+        group_id = self.group_id
+        db.run(lambda: repo.remove_from_group(group_id, product.id),
+               what="remove from the group")
         self._populate()  # rebuild without the product
 
     def _add_to_cart(self, product) -> None:
         """Add the product to the shopping cart immediately (no-op if already in)."""
-        repo.add_to_cart(product.id)
+        db.run(lambda: repo.add_to_cart(product.id), what="add to the cart")
 
     def _move(self, product, target_group_id) -> None:
         """Move a product out of this group and into another (the product stays
         tracked; only its group membership changes)."""
-        repo.remove_from_group(self.group_id, product.id)
-        repo.add_to_group(target_group_id, product.id)  # no-op if already a member
+        self._move_with(product, lambda: target_group_id)
+
+    def _move_with(self, product, get_target) -> None:
+        source = self.group_id
+
+        def move():
+            # Add first: if the second step fails, the product isn't lost from both.
+            repo.add_to_group(get_target(), product.id)  # no-op if already a member
+            repo.remove_from_group(source, product.id)
+
+        db.run(move, what="move the product")
         self._populate()  # this group loses the product; the main list is unchanged
 
     def _move_to_new(self, product) -> None:
         name, ok = QInputDialog.getText(self, "New group", "Group name:")
         if ok and name.strip():
-            group = repo.create_group(name.strip())
-            self._move(product, group.id)
+            self._move_with(product, lambda: repo.create_group(name.strip()).id)
 
     def _delete(self, product) -> None:
         confirm = QMessageBox.question(
@@ -340,17 +379,13 @@ class GroupViewDialog(QDialog):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        repo.remove_from_group(self.group_id, product.id)  # drop group membership
-        repo.delete_product(product.id)                    # soft-delete from the list
+        # Soft-deletes it from the list; that also takes it out of every group.
+        db.run(lambda: repo.delete_product(product.id), what="delete the product")
         if self._on_changed is not None:
             self._on_changed()   # let the main window refresh its table
         self._populate()         # rebuild this view without the product
 
     @staticmethod
-    def _thirty_day_low(product_id, since):
-        prices = [h.price for h in repo.get_price_history(product_id, since=since) if h.price is not None]
-        return min(prices) if prices else None
-
     # --- combined graph ----------------------------------------------------
 
     @staticmethod
@@ -388,6 +423,8 @@ class GroupViewDialog(QDialog):
     def _on_timescale_changed(self, label: str) -> None:
         self._timescale = label
         ui_state.set_value("group_view/timescale", label)
+        if not self._covers(self._history_start()):
+            self._load_history()
         self._redraw_graph()
 
     def _redraw_graph(self) -> None:
@@ -436,19 +473,79 @@ class GroupViewDialog(QDialog):
         self._save_hidden()
         self._redraw_graph()
 
-    def _points(self, product_id, since):
-        """A product's (timestamp, price) points for the current timescale,
-        cached so ticking boxes redraws without re-querying."""
-        key = (product_id, self._timescale)
-        if key not in self._history:
-            self._history[key] = [
-                (h.captured_at.replace(tzinfo=timezone.utc).timestamp(), h.price)
-                for h in repo.get_price_history(product_id, since=since)
-                if h.price is not None
-            ]
-        return self._history[key]
+    # --- price history (30-day low + graph) -----------------------------------
+
+    @staticmethod
+    def _cutoff(since) -> float:
+        """A naive-UTC cutoff as a timestamp; 0 for "all time"."""
+        return 0.0 if since is None else since.replace(tzinfo=timezone.utc).timestamp()
+
+    def _history_start(self) -> float:
+        """How far back is needed: the graph's timescale, and 30 days for the low."""
+        return min(self._cutoff(since_for(self._timescale)),
+                   self._cutoff(since_for("1 Month")))
+
+    def _covers(self, start: float) -> bool:
+        # A minute's slack: "1 month ago" moves on while the window is open.
+        return self._points_since is not None and self._points_since <= start + 60
+
+    def _load_history(self) -> None:
+        """Load every member's history once, a few products per step, so other work
+        can run in between; the lows fill in on the way and the graph at the end."""
+        self._history_run += 1
+        self._points_since = self._history_start()
+        self._load_history_step(self._history_run, 0)
+
+    def _load_history_step(self, run, start) -> None:
+        ids = [m.id for m in self.members]
+        if start >= len(ids):
+            self._history_note = ""
+            return
+        self._history_note = f"Loading price history… {start}/{len(ids)}"
+        chunk = ids[start:start + _HISTORY_CHUNK]
+        since = (datetime.fromtimestamp(self._points_since, timezone.utc)
+                 if self._points_since else None)
+
+        def load():
+            return {pid: [(h.captured_at.replace(tzinfo=timezone.utc).timestamp(), h.price)
+                          for h in repo.get_price_history(pid, since=since)
+                          if h.price is not None]
+                    for pid in chunk}
+
+        db.run(load, partial(self._on_history, run, start + len(chunk)),
+               partial(self._on_history_failed, run), owner=self, background=True)
+
+    def _on_history(self, run, loaded, points) -> None:
+        if run != self._history_run:
+            return
+        self._points.update(points)
+        for row, member in enumerate(self.members):  # rows are in self.members order
+            if member.id in points:
+                self.table.item(row, _COL_LOW).setText(self._low_text(member))
+        self._load_history_step(run, loaded)
+        self._redraw_graph()
+
+    def _on_history_failed(self, run, exc) -> None:
+        if run != self._history_run:
+            return
+        self._points_since = None  # incomplete: changing the timescale tries again
+        self._history_note = f"Couldn't load the price history: {exc}"
+        self._redraw_graph()
+
+    def _low_text(self, product) -> str:
+        """The lowest price in the last 30 days ("…" until it's loaded)."""
+        if product.id not in self._points:
+            return "…"
+        since = self._cutoff(since_for("1 Month"))
+        prices = [price for ts, price in self._points[product.id] if ts >= since]
+        return format_price(min(prices), product.currency) if prices else "—"
 
     def _build_graph(self):
+        if self._history_note:
+            note = QLabel(self._history_note)
+            note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            return note
+
         axis = pg.DateAxisItem(orientation="bottom")
         plot = pg.PlotWidget(axisItems={"bottom": axis})
         t = style_plot(plot)
@@ -463,9 +560,9 @@ class GroupViewDialog(QDialog):
             return empty
 
         plotted = False
-        since = since_for(self._timescale)
+        since = self._cutoff(since_for(self._timescale))
         for product in shown:
-            points = self._points(product.id, since)
+            points = [p for p in self._points.get(product.id, ()) if p[0] >= since]
             if not points:
                 continue
             xs = [t for t, _ in points]
@@ -495,5 +592,7 @@ class GroupViewDialog(QDialog):
         return empty
 
     def done(self, result) -> None:
+        self._closed = True
+        self._history_run += 1  # stop loading history nobody will see
         ui_state.save_geometry(self, "group_view")
         super().done(result)

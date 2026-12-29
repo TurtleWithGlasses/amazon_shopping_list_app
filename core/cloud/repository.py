@@ -389,7 +389,7 @@ def get_price_history(product_id, since=None) -> List[CloudHistory]:
 
 
 @_resilient
-def recent_history(since) -> dict:
+def recent_history(since, checkpoint=None) -> dict:
     """All price points since `since`, grouped by product id (RLS scopes to the
     user). Used to compute price trends (Phase 37). Paginated, because Supabase
     caps a single response at 1000 rows — a week of snapshots easily exceeds it,
@@ -411,6 +411,8 @@ def recent_history(since) -> dict:
             )
         if len(rows) < size:
             break
+        if checkpoint is not None:
+            checkpoint()  # many pages: let more urgent calls go first
         start += size
     return result
 
@@ -648,24 +650,6 @@ def cart_products() -> List[CloudProduct]:
 
 @_resilient
 def cart_product_ids() -> set:
-    client = get_client()
-    rows = client.table("cart_items").select("product_id").execute().data
-    ids = [r["product_id"] for r in rows]
-    if not ids:
-        return set()
-    # Only count products that still exist (not soft-deleted).
-    active = (client.table("products").select("id").in_("id", ids)
-              .is_("deleted_at", "null").execute().data)
-    return {r["id"] for r in active}
-
-
-@_resilient
-def is_in_cart(product_id) -> bool:
-    return bool(get_client().table("cart_items").select("id").eq(
-        "product_id", product_id
-    ).limit(1).execute().data)
-
-
-@_resilient
-def cart_count() -> int:
-    return len(cart_product_ids())
+    """Ids of the products in the cart."""
+    rows = get_client().table("cart_items").select("product_id").execute().data
+    return {r["product_id"] for r in rows}

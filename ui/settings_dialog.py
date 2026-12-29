@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
 )
 
 from core.cloud import auth
-from services import export as export_service
 from services import telegram as tg
 from services.timescales import DEFAULT_TIMESCALE, TIMESCALE_LABELS
 from ui.theme import DEFAULT_THEME, THEME_CHOICES, apply_theme, user_font_size
@@ -282,12 +281,7 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "Save export", default, file_filter)
         if not path:
             return
-        try:
-            rows = export_service.export_to_file(path, self.timescale.currentText())
-        except Exception as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
-            return
-        QMessageBox.information(self, "Exported", f"Exported {rows} row(s) to {path}")
+        self.parent().export_to(path, self.timescale.currentText(), announce=True)
 
     def done(self, result) -> None:
         save_geometry(self, "settings")

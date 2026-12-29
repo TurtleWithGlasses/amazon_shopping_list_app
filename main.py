@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 from core.cloud.config import is_configured
 from core.db import init_db
 from ui.icons import app_icon
+from ui.db_worker import db
 from ui.main_window import MainWindow
 from ui.theme import DEFAULT_THEME, apply_theme
 
@@ -72,6 +73,7 @@ def _run_cloud(app: QApplication, guard=None) -> None:
             guard.bind_window(window)  # a repeat launch should raise this window
         window.show()
         app.exec()
+        db.flush()  # finish pending saves while still signed in
         if getattr(window, "logout_requested", False):
             auth.sign_out()
             session_store.clear_session()
@@ -115,6 +117,7 @@ def main() -> None:
         guard.bind_window(window)
         window.show()
         app.exec()
+        db.flush()
     sys.exit(0)
 
 

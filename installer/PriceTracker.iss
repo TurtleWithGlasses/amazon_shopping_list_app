@@ -4,7 +4,7 @@
 ; Output: installer\Output\PriceTracker-Setup.exe
 
 #define AppName "Price Tracker"
-#define AppVersion "0.21.8"
+#define AppVersion "0.21.9"
 #define AppExe "PriceTracker.exe"
 
 [Setup]

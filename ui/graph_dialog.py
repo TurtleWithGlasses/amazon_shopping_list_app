@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QVBoxLayo
 
 from core import datastore as repo
 from services.timescales import DEFAULT_TIMESCALE, TIMESCALE_LABELS, since_for
+from ui.db_worker import db
 from ui.graph_style import HOVER_COLOR, style_plot
 from ui.ui_state import remember_combo_text, restore_geometry, save_geometry
 
@@ -37,16 +38,19 @@ class GraphDialog(QDialog):
                            color=self._theme["subtext"])
         layout.addWidget(self.plot)
 
-        self.empty_label = QLabel("No price history for this timescale yet.")
+        self.empty_label = QLabel()
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_label)
 
-        self.timescale.currentTextChanged.connect(self._redraw)
-        self._redraw()
+        self.timescale.currentTextChanged.connect(self._load)
+        self._load()
 
-    def _history(self):
-        since = since_for(self.timescale.currentText())
-        return repo.get_price_history(self.product.id, since=since)
+    def _load(self) -> None:
+        product_id, since = self.product.id, since_for(self.timescale.currentText())
+        self._show_note("Loading price history…")
+        db.run(lambda: repo.get_price_history(product_id, since=since), self._redraw,
+               lambda exc: self._show_note(f"Couldn't load the price history:\n{exc}"),
+               key=("graph", id(self)), owner=self)
 
     @staticmethod
     def _ts(captured_at) -> float:
@@ -66,13 +70,17 @@ class GraphDialog(QDialog):
         )
         self.plot.addItem(scatter)
 
-    def _redraw(self) -> None:
+    def _show_note(self, text: str) -> None:
+        self.empty_label.setText(text)
+        self.empty_label.setVisible(True)
+        self.plot.setVisible(False)
+
+    def _redraw(self, history) -> None:
         points = [(self._ts(h.captured_at), h.price)
-                  for h in self._history() if h.price is not None]
+                  for h in history if h.price is not None]
         self.plot.clear()
         if not points:
-            self.empty_label.setVisible(True)
-            self.plot.setVisible(False)
+            self._show_note("No price history for this timescale yet.")
             return
         self.empty_label.setVisible(False)
         self.plot.setVisible(True)

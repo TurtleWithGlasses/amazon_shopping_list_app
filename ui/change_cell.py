@@ -66,9 +66,10 @@ def set_period(key: str) -> None:
 
 def set_base_prices(prices: Dict[str, Dict[int, float]], first=None) -> None:
     """Replace the cached 'price N days ago' map (from `repo.prices_at`) and,
-    when given, each product's first tracked point (from `repo.first_prices`)."""
+    each product's first tracked point (from `repo.first_prices`). None = keep."""
     global _base_prices, _first_prices
-    _base_prices = prices or {}
+    if prices is not None:
+        _base_prices = prices
     if first is not None:
         _first_prices = first
 

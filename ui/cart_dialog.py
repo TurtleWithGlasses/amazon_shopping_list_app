@@ -4,6 +4,7 @@ Cart items reference tracked products, so a price change from any refresh flows
 straight into the line totals and the grand total the next time the cart opens.
 Quantities are editable inline and persist immediately.
 """
+import html
 from functools import partial
 
 from PySide6.QtCore import QPoint, Qt, QUrl
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 from core import datastore as repo
 from core.currency import normalize_currency
 from ui.change_cell import add_period_actions, change_header, change_item
+from ui.db_worker import db
 from ui.formatting import format_price
 from ui.image_cache import THUMB_SIZE, ImageLoader, thumbnail_label
 from ui.logos import _domain_key, logo_pixmap
@@ -112,6 +114,9 @@ class CartDialog(QDialog):
         bottom.addWidget(self.clear_button)
         layout.addLayout(bottom)
 
+        self._intro.setText("Loading your cart…")
+        self.clear_button.setEnabled(False)
+        self.set_refresh_state(False)
         self._reload()
 
     # --- data --------------------------------------------------------------
@@ -122,7 +127,13 @@ class CartDialog(QDialog):
         self._reload()
 
     def _reload(self) -> None:
-        self.products = repo.cart_products()
+        db.run(repo.cart_products, self._show, self._on_load_failed, key="cart", owner=self)
+
+    def _on_load_failed(self, exc) -> None:
+        self._intro.setText(html.escape(f"Couldn't load your cart: {exc}"))
+
+    def _show(self, products) -> None:
+        self.products = products
         self._by_id = {p.id: p for p in self.products}
         self._qty = {p.id: (getattr(p, "quantity", 1) or 1) for p in self.products}
         self._total_items = {}
@@ -286,7 +297,11 @@ class CartDialog(QDialog):
 
     def _on_qty_changed(self, product_id, value) -> None:
         self._qty[product_id] = value
-        repo.set_cart_quantity(product_id, value)
+        # Keyed: holding the arrow down saves the last value, not each step.
+        db.run(lambda: repo.set_cart_quantity(product_id, value),
+               key=("cart_qty", product_id), what="save the quantity")
+        if db.is_pending("cart"):
+            self._reload()  # that load was read before this change
         product = self._by_id.get(product_id)
         item = self._total_items.get(product_id)
         if product is not None and item is not None:
@@ -313,7 +328,7 @@ class CartDialog(QDialog):
         self._reload()
 
     def _remove(self, product_id) -> None:
-        repo.remove_from_cart(product_id)
+        db.run(lambda: repo.remove_from_cart(product_id), what="remove from the cart")
         self._reload()
 
     def _delete(self, product) -> None:
@@ -326,8 +341,8 @@ class CartDialog(QDialog):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        repo.remove_from_cart(product.id)  # drop cart membership
-        repo.delete_product(product.id)    # soft-delete from the main list
+        # Soft-deletes it from the main list; that also takes it out of the cart.
+        db.run(lambda: repo.delete_product(product.id), what="delete the product")
         if self._on_changed is not None:
             self._on_changed()  # let the main window refresh its table
         self._reload()
@@ -340,7 +355,7 @@ class CartDialog(QDialog):
             "Remove all items from the cart? The products themselves stay tracked.",
         )
         if confirm == QMessageBox.StandardButton.Yes:
-            repo.clear_cart()
+            db.run(repo.clear_cart, what="clear the cart")
             self._reload()
 
     # --- Change period (shared with the main table and group view) ------------

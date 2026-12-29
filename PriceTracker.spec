@@ -60,7 +60,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["streamlit", "streamlit_autorefresh", "tkinter", "PyQt5", "PyQt6", "PySide2"],
+    excludes=["streamlit", "streamlit_autorefresh", "tkinter", "PyQt5", "PyQt6", "PySide2",
+              "pytest", "_pytest", "pygments"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

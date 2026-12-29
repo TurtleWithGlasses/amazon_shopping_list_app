@@ -625,8 +625,22 @@ edit / move) clears the cache.
   column, List dropdown and right-click menu share it, and `list_groups()` counts
   from it instead of asking per group.
 - **Memory.** `ImageLoader` keeps only scaled thumbnails, not the full-size photos.
-- *Still open:* most database calls run on the GUI thread, so they block the window
-  while they wait.
+
+**v0.21.9:** database calls no longer block the window.
+- Every call runs on **one background thread**
+  ([ui/db_worker.py](../ui/db_worker.py)): `db.run(fn, done, error)`. Jobs run in
+  the order they were submitted and callbacks arrive on the GUI thread in that order,
+  so "submit a write, then a reload" always shows the write. One thread also means the
+  shared HTTP/2 connection is never used by two calls at once. Long read-only loads
+  are `background` jobs: they give way to the user's actions between pages.
+- The main window keeps the products, groups and cart in memory. Sorting, filtering,
+  menus and the Edit dialog use that, and ▲ / ▼ show the new order before it's saved.
+- The group view opens at once and loads each product's history once (it was twice),
+  a few products at a time; the graph, cart and Manage groups windows show "Loading…".
+- A failed save opens a "Not saved" message, and the list goes back to what is stored.
+- `main.py` waits up to 15 s for pending saves on quit / log out (`db.flush`).
+- *Still on the GUI thread:* signing in, account changes in Settings and the Telegram
+  test (one request each).
 
 ---
 
@@ -645,9 +659,9 @@ sites, so revisit only if browser-fallback sites come to dominate a refresh.
 - **Offline-DB migration gap**: running **not logged in** can crash on missing
   `image_url` / `position` columns (the local SQLite predates them). Add a tiny
   startup migration / schema check so the offline path doesn't break.
-- **No automated tests yet**: add a `pytest` suite — adapter parse-tests against
-  saved HTML fixtures, plus price-parsing / dedup / notification-format tests —
-  so scrapers and core logic can change safely as the app grows.
+- **Few automated tests**: `tests/` covers the database worker and saving a scrape
+  (`python -m pytest`). Still to add: adapter parse-tests against saved HTML
+  fixtures, plus price-parsing / dedup / notification-format tests.
 - **Dedicated adapters** for Teknosa / Vatan / Media Markt / Trendyol (currently
   scraped via the generic adapter, which may misread price/stock).
 - **Transient price spikes (v0.17.7 fix):** adapters could grab a *recommended*
