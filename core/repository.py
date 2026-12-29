@@ -201,7 +201,7 @@ def apply_scrape_result(
 
         if name:
             product.name = name
-        if currency is not None:
+        if currency:  # a page without a price has none: keep the known one
             product.currency = normalize_currency(currency)
         if price is not None:
             product.last_price = price

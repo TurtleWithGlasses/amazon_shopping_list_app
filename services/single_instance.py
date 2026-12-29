@@ -29,6 +29,7 @@ class SingleInstance:
         self.name = _server_name()
         self._server = None
         self._window = None
+        self._reopen = False
 
     def already_running(self) -> bool:
         """True if another instance holds the lock (and was asked to surface).
@@ -58,6 +59,15 @@ class SingleInstance:
         time a new MainWindow is created across a logout/login cycle)."""
         self._window = window
 
+    def begin_closing(self) -> None:
+        """The window is gone and the last saves are finishing: from now on a second
+        launch is remembered (see `reopen_requested`) instead of raising it."""
+        self._window = None
+        self._reopen = False
+
+    def reopen_requested(self) -> bool:
+        return self._reopen
+
     def _on_new_connection(self) -> None:
         conn = self._server.nextPendingConnection()
         if conn is not None:
@@ -68,6 +78,7 @@ class SingleInstance:
     def _surface(self) -> None:
         window = self._window
         if window is None:
+            self._reopen = True
             return
         # Clear the minimized bit (keeps maximized/fullscreen), un-hide if it was
         # closed to the tray, then bring it to the front and focus it.

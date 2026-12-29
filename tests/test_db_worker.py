@@ -3,7 +3,7 @@ import threading
 import time
 
 import pytest
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QTimer
 from PySide6.QtTest import QTest
 from shiboken6 import delete
 
@@ -181,3 +181,17 @@ def test_detach_drops_writes_that_are_too_late(db):
     release.set()
     wait_for(lambda: after)
     assert ran == ["later"]
+
+
+def test_drain_finishes_writes_and_keeps_handling_events(db):
+    ran, callbacks, events = [], [], []
+    db.run(lambda: (time.sleep(0.2), ran.append("write")), callbacks.append)
+    QTimer.singleShot(50, lambda: events.append(list(ran)))
+    assert db.drain(3)
+    assert ran and events == [[]] and not callbacks
+
+
+def test_drain_gives_up_after_its_timeout(db):
+    release = hold(db)
+    assert not db.drain(0.05)
+    release.set()

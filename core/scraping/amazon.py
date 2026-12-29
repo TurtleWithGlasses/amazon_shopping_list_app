@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from .base import ProductData, RetailerAdapter
+from .generic import _parse_price
 
 _TITLE_SELECTORS = ["#productTitle", "#title", "h1.a-size-large span", "#btAsinTitle"]
 _TITLE_CSS = ", ".join(_TITLE_SELECTORS)
@@ -33,6 +34,13 @@ _PRICE_CONTAINER_SELECTORS = [
     "#price_inside_buybox",
     "#kindle-price",
 ]
+
+# For pages that show a price without its symbol. Only stores that sell in a single
+# currency: amazon.com shows prices in the visitor's own.
+_DOMAIN_CURRENCY = {
+    "amazon.com.tr": "TL", "amazon.co.uk": "£", "amazon.de": "€", "amazon.fr": "€",
+    "amazon.it": "€", "amazon.es": "€", "amazon.nl": "€",
+}
 
 _STOCK_SELECTORS = [
     "#availability .primary-availability-message",
@@ -78,6 +86,9 @@ class AmazonAdapter(RetailerAdapter):
             return ProductData(url=clean_url, error=self._classify_failure(soup))
 
         price, currency = self._extract_price_and_currency(soup)
+        if price is not None and not currency:
+            domain = urlparse(clean_url).netloc.lower().removeprefix("www.")
+            currency = _DOMAIN_CURRENCY.get(domain, "")
         stock = self._extract_stock(soup)
         image_url = self._extract_image(soup)
         return ProductData(
@@ -112,11 +123,13 @@ class AmazonAdapter(RetailerAdapter):
                     return float(f"{whole}.{fraction}"), currency
             text = container.get_text(strip=True)
             if text:
-                currency = re.sub(r"[\d\s.,]", "", text).strip()
-                digits = re.sub(r"[^\d.]", "", text.replace(",", ""))
-                match = re.search(r"\d+\.?\d*", digits)
-                if match:
-                    return float(match.group()), currency
+                symbols = re.findall(r"[^\d\s.,]+", text)
+                currency = symbols[0] if symbols else ""
+                # The first number only: the price can be repeated for screen readers.
+                match = re.search(r"\d[\d.,]*", text)
+                price = _parse_price(match.group().rstrip(".,")) if match else None
+                if price is not None:
+                    return price, currency
         return None, ""
 
     @staticmethod

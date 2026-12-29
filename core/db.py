@@ -45,15 +45,21 @@ def init_db() -> None:
 
 
 def _migrate(engine: Engine) -> None:
-    """Add columns that create_all can't add to a pre-existing table."""
+    """Add the columns that create_all can't add to a table from an older version."""
     with engine.begin() as conn:
-        existing = {row[1] for row in conn.execute(text("PRAGMA table_info(products)"))}
-        if "deleted_at" not in existing:
-            conn.execute(text("ALTER TABLE products ADD COLUMN deleted_at DATETIME"))
-        if "last_scrape_ok" not in existing:
-            conn.execute(text("ALTER TABLE products ADD COLUMN last_scrape_ok BOOLEAN"))
-        if "last_error" not in existing:
-            conn.execute(text("ALTER TABLE products ADD COLUMN last_error VARCHAR"))
+        for table in Base.metadata.sorted_tables:
+            existing = {row[1] for row in conn.execute(text(f'PRAGMA table_info("{table.name}")'))}
+            for column in table.columns:
+                if column.name in existing:
+                    continue
+                sql = (f'ALTER TABLE "{table.name}" ADD COLUMN {column.name} '
+                       f"{column.type.compile(engine.dialect)}")
+                default = column.default.arg if column.default is not None else None
+                if isinstance(default, (bool, int, float)):
+                    sql += f" NOT NULL DEFAULT {int(default) if isinstance(default, bool) else default}"
+                elif isinstance(default, str):
+                    sql += " NOT NULL DEFAULT '" + default.replace("'", "''") + "'"
+                conn.execute(text(sql))
 
 
 @contextmanager

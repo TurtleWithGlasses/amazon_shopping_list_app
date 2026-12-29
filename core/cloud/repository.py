@@ -323,7 +323,7 @@ def apply_scrape_result(product_id, name=None, price=None, currency=None,
         updates["prev_stock"] = current.last_stock
     if name:
         updates["name"] = name
-    if currency is not None:
+    if currency:  # a page without a price has none: keep the known one
         updates["currency"] = normalize_currency(currency)
     if price is not None:
         updates["last_price"] = price

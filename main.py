@@ -45,30 +45,55 @@ def _log_out() -> None:
     db.run(sign_out, error=lambda exc: None)
 
 
+def _finish_saves(guard, timeout: float = 15.0) -> bool:
+    """After the last window closed: let the pending saves finish. True if the app was
+    started again meanwhile, so it should reopen instead of exiting."""
+    if guard is not None:
+        guard.begin_closing()
+    web.flush(0)  # nothing to save there: just forget the results
+    db.drain(timeout)
+    return guard is not None and guard.reopen_requested()
+
+
+def _show_main_window(app: QApplication, guard=None):
+    """Run the main window until it is closed for real. Returns (logged out, updating)."""
+    window = MainWindow()
+    if guard is not None:
+        guard.bind_window(window)  # a repeat launch should raise this window
+    window.show()
+    app.exec()
+    window.stop_activity()
+    return window.logout_requested, window.updating
+
+
+def _run_local(app: QApplication, guard=None) -> None:
+    while True:
+        _, updating = _show_main_window(app, guard)
+        if not _finish_saves(guard) or updating:
+            return
+
+
 def _run_cloud(app: QApplication, guard=None) -> None:
     """Login → main window loop. Logout returns to the login screen."""
     from core import datastore
     from core.cloud import repository as cloud_repo
 
-    logged_out = False
+    signed_in = logged_out = False
     while True:
-        if not _ensure_logged_in(guard, use_saved=not logged_out):
+        if not signed_in and not _ensure_logged_in(guard, use_saved=not logged_out):
             # Let a registration or password reset still in flight finish, or the
             # saves that were pending at Log out.
-            db.flush(15 if logged_out else 5)
+            if _finish_saves(guard, 15 if logged_out else 5):
+                continue
             return  # cancelled → exit app
         datastore.set_backend(cloud_repo)
-        window = MainWindow()
-        if guard is not None:
-            guard.bind_window(window)  # a repeat launch should raise this window
-        window.show()
-        app.exec()
-        web.flush(0)  # nothing to save there: just forget the results
-        logged_out = getattr(window, "logout_requested", False)
-        if not logged_out:
-            db.flush()  # normal quit: finish pending saves first
-            return
-        _log_out()  # and require sign-in again
+        logged_out, updating = _show_main_window(app, guard)
+        signed_in = not logged_out
+        if logged_out:
+            web.flush(0)
+            _log_out()  # and require sign-in again
+        elif not _finish_saves(guard) or updating:
+            return  # normal quit
 
 
 def _set_windows_app_id() -> None:
@@ -103,11 +128,7 @@ def main() -> None:
     if is_configured():
         _run_cloud(app, guard)
     else:
-        window = MainWindow()
-        guard.bind_window(window)
-        window.show()
-        app.exec()
-        db.flush()
+        _run_local(app, guard)
     sys.exit(0)
 
 

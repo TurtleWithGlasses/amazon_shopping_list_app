@@ -678,6 +678,18 @@ edit / move) clears the cache.
   after the sign-out.
 - Quitting still waits for pending saves, with no window open.
 
+**v0.21.15:** reopening right after quitting, and three roadmap follow-ups.
+- While the last saves finish after quitting (`db.drain`, up to 15 s), the app keeps
+  answering: starting it again reopens the window. Before, that launch did nothing.
+  Quitting also stops a running refresh.
+- **Currency:** a scrape without a price no longer blanks the stored currency, and the
+  Amazon adapter fills in a missing symbol for stores with a single currency.
+- **Amazon price:** plain-text prices in Turkish style ("1.299,50 TL") were read as
+  1.2995; they are now read correctly.
+- **Old local databases:** `init_db` adds every column the models have and the file lacks.
+- **Tests:** price parsing, all store adapters (small made-up pages), stock text, the
+  notification log and the database upgrade.
+
 ---
 
 ## Upcoming
@@ -692,12 +704,8 @@ sites, so revisit only if browser-fallback sites come to dominate a refresh.
 ---
 
 ## Known follow-ups / tech debt
-- **Offline-DB migration gap**: running **not logged in** can crash on missing
-  `image_url` / `position` columns (the local SQLite predates them). Add a tiny
-  startup migration / schema check so the offline path doesn't break.
-- **Few automated tests**: `tests/` covers the database worker and saving a scrape
-  (`python -m pytest`). Still to add: adapter parse-tests against saved HTML
-  fixtures, plus price-parsing / dedup / notification-format tests.
+- **Adapter tests use made-up pages**: saved HTML from real product pages would also
+  catch layout changes.
 - **Dedicated adapters** for Teknosa / Vatan / Media Markt / Trendyol (currently
   scraped via the generic adapter, which may misread price/stock).
 - **Transient price spikes (v0.17.7 fix):** adapters could grab a *recommended*
@@ -716,13 +724,8 @@ sites, so revisit only if browser-fallback sites come to dominate a refresh.
   and never displayed recent prices (manual refreshes saved but weren't shown).
   Fixed by paginating it in 1000-row chunks (same as `recent_history`). Prices
   were always stored; only the read was capped. Local/SQLite was unaffected.
-- **Amazon currency sometimes blank**: some amazon.com.tr listings are stored
-  with an empty `currency`, so prices show without a "TL" suffix. The cart works
-  around it (folds blank into the single known currency), but the Amazon adapter
-  should capture the currency reliably so the value is correct at the source.
-  *(v0.14.1 added `core/currency.py` normalization so equivalent labels like
-  `TRY`/`TL`/`₺` render and total as one currency — but a truly blank label is
-  still a capture gap, not an alias.)*
+- **Amazon currency on amazon.com**: a price shown without its symbol is still stored
+  without a currency there, as that store shows prices in the visitor's own currency.
 - **Code signing**: unsigned exe/installer triggers SmartScreen. Needs an
   Authenticode certificate (see `BUILD.md`).
 - The `.exe` must be rebuilt (`build.bat`) after dependency or asset changes.

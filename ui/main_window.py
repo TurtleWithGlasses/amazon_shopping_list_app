@@ -190,6 +190,8 @@ class MainWindow(QMainWindow):
         self._load_retry_timer.timeout.connect(self._start_initial_load)
         self._really_quit = False
         self.logout_requested = False
+        self._watching_db = True      # shows failed saves (connected below)
+        self.updating = False         # quitting to run a downloaded installer
         self._tray_available = False
         self.tray_icon = None
         # per-batch refresh state
@@ -2003,6 +2005,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Update", f"Could not launch the installer:\n{exc}")
             return
+        self.updating = True
         self._quit()
 
     def _show_about(self) -> None:
@@ -2212,6 +2215,15 @@ class MainWindow(QMainWindow):
         self.user_label.setText(f"Signed in as {name}" if name else "")
         self.user_label.setVisible(bool(name))
 
+    def stop_activity(self) -> None:
+        """Start nothing more that would need saving: the window is closing for good."""
+        self._refresh_timer.stop()
+        self._snapshot_timer.stop()
+        self._stop_refresh()
+        if self._watching_db:
+            self._watching_db = False
+            db.failed.disconnect(self._on_db_failed)
+
     def _logout(self) -> None:
         confirm = QMessageBox.question(
             self, "Log out", "Log out? You'll need to sign in again next time."
@@ -2221,10 +2233,7 @@ class MainWindow(QMainWindow):
         # Close the window for real so main.py can return to the login screen.
         self.logout_requested = True
         self._really_quit = True
-        # Nothing new may be saved from here on: the next user could be signed in.
-        self._refresh_timer.stop()
-        self._snapshot_timer.stop()
-        self._stop_refresh()
+        self.stop_activity()  # the next user could be signed in
         self._save_layout()
         if self.tray_icon is not None:
             self.tray_icon.hide()

@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, Slot
 from shiboken6 import isValid
 
 
@@ -114,6 +114,18 @@ class DbWorker(QObject):
                 job.expires = expires
             self._epoch += 1
         self._latest.clear()
+
+    def drain(self, timeout: float = 15.0) -> bool:
+        """Like flush(), but keeps handling events meanwhile, e.g. a second launch of
+        the app. For use after the window is closed."""
+        self.detach(timeout)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._cond:
+                if self._cond.wait_for(lambda: not self._queue and not self._running, 0.02):
+                    break
+            QCoreApplication.processEvents()
+        return self.flush(0)
 
     @Slot(object, object, object)
     def _deliver(self, job, result, exc) -> None:
