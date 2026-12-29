@@ -2201,10 +2201,13 @@ class MainWindow(QMainWindow):
         self.reload("Removed from group")  # List column
 
     def _open_settings(self) -> None:
-        SettingsDialog(self).exec()
+        dialog = SettingsDialog(self)
+        dialog.name_changed.connect(self._show_user_name)
+        dialog.exec()
         # Theme may have changed — rebuild rows so the link color follows it.
         self._render()
-        # Name may have changed — refresh the banner.
+
+    def _show_user_name(self) -> None:
         name = auth.current_display_name()
         self.user_label.setText(f"Signed in as {name}" if name else "")
         self.user_label.setVisible(bool(name))

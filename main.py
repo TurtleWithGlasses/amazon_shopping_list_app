@@ -66,6 +66,7 @@ def _run_cloud(app: QApplication, guard=None) -> None:
 
     while True:
         if not _ensure_logged_in():
+            db.flush(5)  # let a registration or password reset still in flight finish
             return  # cancelled → exit app
         datastore.set_backend(cloud_repo)
         window = MainWindow()

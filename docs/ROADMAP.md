@@ -639,8 +639,16 @@ edit / move) clears the cache.
   a few products at a time; the graph, cart and Manage groups windows show "Loading…".
 - A failed save opens a "Not saved" message, and the list goes back to what is stored.
 - `main.py` waits up to 15 s for pending saves on quit / log out (`db.flush`).
-- *Still on the GUI thread:* signing in, account changes in Settings and the Telegram
-  test (one request each).
+
+**v0.21.10:** signing in and account changes no longer block the window.
+- Log in, Register, the password-reset steps and the name / password / email changes in
+  Settings run on the same background thread (`db.run`). Buttons are disabled while a
+  request runs, and pressing Enter again doesn't send it twice.
+- Closing the sign-in window while it is signing in cancels it: nothing is remembered.
+  Closing Settings or the reset window doesn't stop a change that was already sent; the
+  result is still shown.
+- *Still on the GUI thread:* the Telegram test (one request), and the automatic sign-in
+  at launch and the sign-out after Log out, which run while no window is open.
 
 ---
 

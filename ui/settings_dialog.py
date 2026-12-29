@@ -1,5 +1,5 @@
 """Settings: change account credentials and export data."""
-from PySide6.QtCore import Qt, QSettings
+from PySide6.QtCore import Qt, QSettings, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,11 +24,14 @@ from PySide6.QtWidgets import (
 from core.cloud import auth
 from services import telegram as tg
 from services.timescales import DEFAULT_TIMESCALE, TIMESCALE_LABELS
+from ui.db_worker import db
 from ui.theme import DEFAULT_THEME, THEME_CHOICES, apply_theme, user_font_size
 from ui.ui_state import restore_geometry, save_geometry
 
 
 class SettingsDialog(QDialog):
+    name_changed = Signal()  # can arrive after the dialog was closed
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
@@ -129,62 +132,90 @@ class SettingsDialog(QDialog):
 
         self.first_edit = QLineEdit(auth.current_first_name())
         self.last_edit = QLineEdit(auth.current_last_name())
-        save_name = QPushButton("Save name")
-        save_name.clicked.connect(self._save_name)
+        self.save_name_button = QPushButton("Save name")
+        self.save_name_button.clicked.connect(self._save_name)
         form.addRow("First name:", self.first_edit)
         form.addRow("Last name:", self.last_edit)
-        form.addRow("", save_name)
+        form.addRow("", self.save_name_button)
 
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_edit.setPlaceholderText("New password (min 6 characters)")
-        change_pw = QPushButton("Change password")
-        change_pw.clicked.connect(self._change_password)
+        self.change_password_button = QPushButton("Change password")
+        self.change_password_button.clicked.connect(self._change_password)
         form.addRow("Password:", self.password_edit)
-        form.addRow("", change_pw)
+        form.addRow("", self.change_password_button)
 
         self.email_edit = QLineEdit(auth.current_email() or "")
-        change_email = QPushButton("Change email")
-        change_email.clicked.connect(self._change_email)
+        self.change_email_button = QPushButton("Change email")
+        self.change_email_button.clicked.connect(self._change_email)
         form.addRow("Email:", self.email_edit)
-        form.addRow("", change_email)
+        form.addRow("", self.change_email_button)
 
         return box
 
+    def _update_account(self, button: QPushButton, fn, done) -> None:
+        """Run an account request on the worker; `button` waits until it's finished.
+        The outcome is shown even if Settings was closed in the meantime."""
+        label = button.text()
+        button.setEnabled(False)
+        button.setText("Saving…")
+
+        def finish(exc=None):
+            button.setText(label)
+            button.setEnabled(True)
+            if exc is None:
+                done()
+            else:
+                QMessageBox.warning(self._box_parent(), "Update failed", str(exc))
+
+        db.run(fn, lambda _: finish(), finish, owner=self)
+
+    def _box_parent(self) -> QWidget:
+        return self if self.isVisible() else self.parentWidget()
+
     def _save_name(self) -> None:
-        try:
-            auth.update_profile(self.first_edit.text().strip(), self.last_edit.text().strip())
-        except Exception as exc:
-            QMessageBox.warning(self, "Update failed", str(exc))
-            return
-        QMessageBox.information(self, "Saved", "Your name was updated.")
+        first, last = self.first_edit.text().strip(), self.last_edit.text().strip()
+
+        def done():
+            self.name_changed.emit()
+            QMessageBox.information(self._box_parent(), "Saved", "Your name was updated.")
+
+        self._update_account(
+            self.save_name_button, lambda: auth.update_profile(first, last), done
+        )
 
     def _change_password(self) -> None:
         password = self.password_edit.text()
         if len(password) < 6:
             QMessageBox.warning(self, "Password", "Password must be at least 6 characters.")
             return
-        try:
-            auth.update_password(password)
-        except Exception as exc:
-            QMessageBox.warning(self, "Update failed", str(exc))
-            return
-        self.password_edit.clear()
-        QMessageBox.information(self, "Password changed", "Your password was updated.")
+
+        def done():
+            if self.password_edit.text() == password:
+                self.password_edit.clear()
+            QMessageBox.information(
+                self._box_parent(), "Password changed", "Your password was updated."
+            )
+
+        self._update_account(
+            self.change_password_button, lambda: auth.update_password(password), done
+        )
 
     def _change_email(self) -> None:
         new_email = self.email_edit.text().strip()
         if not new_email:
             return
-        try:
-            auth.update_email(new_email)
-        except Exception as exc:
-            QMessageBox.warning(self, "Update failed", str(exc))
-            return
-        QMessageBox.information(
-            self, "Confirm email",
-            "A confirmation link was sent to the new address. "
-            "The change takes effect once you confirm it.",
+
+        def done():
+            QMessageBox.information(
+                self._box_parent(), "Confirm email",
+                "A confirmation link was sent to the new address. "
+                "The change takes effect once you confirm it.",
+            )
+
+        self._update_account(
+            self.change_email_button, lambda: auth.update_email(new_email), done
         )
 
     # --- telegram ----------------------------------------------------------

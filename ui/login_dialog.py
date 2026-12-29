@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.cloud import auth, session_store
+from ui.db_worker import db
 
 
 class LoginDialog(QDialog):
@@ -70,34 +71,51 @@ class LoginDialog(QDialog):
         layout.addWidget(self.status)
 
         self.password_edit.returnPressed.connect(self._login)
+        self._busy = False
 
     def _credentials(self):
         return self.email_edit.text().strip(), self.password_edit.text()
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
-        self.login_button.setEnabled(not busy)
-        self.register_button.setEnabled(not busy)
+        self._busy = busy
+        for button in (self.login_button, self.register_button, self.forgot_button):
+            button.setEnabled(not busy)
         self.status.setText(message)
 
     def _login(self) -> None:
+        if self._busy:
+            return  # Enter also works while the button is disabled
         email, password = self._credentials()
         if not email or not password:
             self.status.setText("Enter your email and password.")
             return
         self._set_busy(True, "Signing in…")
-        try:
+
+        def sign_in():
             auth.sign_in(email, password)
-        except Exception as exc:
-            self._set_busy(False, "")
-            QMessageBox.warning(self, "Sign in failed", self._friendly_error(exc))
-            return
+            return auth.current_refresh_token()
+
+        db.run(sign_in, lambda token: self._signed_in(token, email),
+               lambda exc: self._failed("Sign in failed", exc), owner=self)
+
+    def _signed_in(self, token, email: str) -> None:
+        if not self.isVisible():
+            return  # cancelled while signing in: stay signed out
         if self.remember_checkbox.isChecked():
-            session_store.save_session(auth.current_refresh_token(), email)
+            session_store.save_session(token, email)
         else:
             session_store.clear_session()
         self.accept()
 
+    def _failed(self, title: str, exc: Exception) -> None:
+        if not self.isVisible():
+            return
+        self._set_busy(False, "")
+        QMessageBox.warning(self, title, self._friendly_error(exc))
+
     def _register(self) -> None:
+        if self._busy:
+            return
         email, password = self._credentials()
         first = self.first_name_edit.text().strip()
         last = self.last_name_edit.text().strip()
@@ -111,11 +129,12 @@ class LoginDialog(QDialog):
             self.status.setText("Password must be at least 6 characters.")
             return
         self._set_busy(True, "Creating account…")
-        try:
-            auth.sign_up(email, password, first_name=first, last_name=last)
-        except Exception as exc:
-            self._set_busy(False, "")
-            QMessageBox.warning(self, "Registration failed", self._friendly_error(exc))
+        db.run(lambda: auth.sign_up(email, password, first_name=first, last_name=last),
+               self._registered,
+               lambda exc: self._failed("Registration failed", exc), owner=self)
+
+    def _registered(self, _response) -> None:
+        if not self.isVisible():
             return
         self._set_busy(False, "")
         QMessageBox.information(

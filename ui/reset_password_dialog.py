@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.cloud import auth
+from ui.db_worker import db
 
 _MIN_PASSWORD = 6
 
@@ -33,6 +34,7 @@ class ResetPasswordDialog(QDialog):
         self.setWindowTitle("Reset password")
         self.setMinimumWidth(420)
         self._email = email
+        self._busy = False
 
         layout = QVBoxLayout(self)
         self.pages = QStackedWidget()
@@ -66,9 +68,11 @@ class ResetPasswordDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setAutoDefault(False)  # Enter must not press it
         self.cancel_button.clicked.connect(self.reject)
         self.send_button = QPushButton("Send code")
         self.send_button.setObjectName("primary")
+        self.send_button.setDefault(True)
         self.send_button.clicked.connect(self._send_code)
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.send_button)
@@ -76,27 +80,36 @@ class ResetPasswordDialog(QDialog):
         self.email_edit.returnPressed.connect(self._send_code)
         return page
 
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self._busy = busy
+        for button in (self.send_button, self.resend_button, self.reset_button):
+            button.setEnabled(not busy)
+        self.status.setText(message)
+
     def _send_code(self) -> None:
+        if self._busy:
+            return  # Enter also works while the button is disabled
         email = self.email_edit.text().strip()
         if not email:
             self.status.setText("Enter your email.")
             return
-        self.send_button.setEnabled(False)
-        self.status.setText("Sending…")
-        try:
-            auth.send_password_reset(email)
-        except Exception as exc:
-            self.status.setText(self._friendly_error(exc))
-            self.send_button.setEnabled(True)
-            return
+        self._set_busy(True, "Sending…")
+        db.run(lambda: auth.send_password_reset(email),
+               lambda _: self._code_sent(email),
+               lambda exc: self._set_busy(False, self._friendly_error(exc)), owner=self)
+
+    def _code_sent(self, email: str) -> None:
+        self._set_busy(False)
+        if not self.isVisible():
+            return  # closed while sending
         self._email = email
         QMessageBox.information(
             self, "Check your email",
             f"If an account exists for {email}, a 6-digit reset code is on its "
             "way. Enter it on the next screen.",
         )
-        self.status.setText("")
         self.pages.setCurrentIndex(1)
+        self.reset_button.setDefault(True)
 
     # --- step 2: verify + set new password --------------------------------
 
@@ -120,6 +133,7 @@ class ResetPasswordDialog(QDialog):
 
         buttons = QHBoxLayout()
         self.resend_button = QPushButton("Resend code")
+        self.resend_button.setAutoDefault(False)
         self.resend_button.clicked.connect(self._send_code)
         buttons.addWidget(self.resend_button)
         buttons.addStretch(1)
@@ -132,6 +146,8 @@ class ResetPasswordDialog(QDialog):
         return page
 
     def _reset(self) -> None:
+        if self._busy:
+            return
         code = "".join(self.code_edit.text().split())  # drop any stray spaces
         new_password = self.new_password_edit.text()
         confirm = self.confirm_edit.text()
@@ -144,20 +160,32 @@ class ResetPasswordDialog(QDialog):
         if new_password != confirm:
             self.status.setText("The passwords don't match.")
             return
-        self.reset_button.setEnabled(False)
-        self.status.setText("Resetting…")
-        try:
-            auth.verify_recovery_otp(self._email, code)
+        email = self._email
+        self._set_busy(True, "Resetting…")
+
+        def reset():
+            auth.verify_recovery_otp(email, code)
             auth.update_password(new_password)
-        except Exception as exc:
-            self.reset_button.setEnabled(True)
-            self.status.setText(self._friendly_error(exc))
-            return
+
+        db.run(reset, self._reset_done, self._reset_failed, owner=self)
+
+    def _reset_done(self, _result) -> None:
+        self._set_busy(False)
+        closed = not self.isVisible()
+        # Closed while resetting: still say that the password did change.
         QMessageBox.information(
-            self, "Password changed",
+            self.parentWidget() if closed else self, "Password changed",
             "Your password has been reset. You can now sign in with it.",
         )
-        self.accept()
+        if not closed:
+            self.accept()
+
+    def _reset_failed(self, exc: Exception) -> None:
+        self._set_busy(False, self._friendly_error(exc))
+        if not self.isVisible():
+            QMessageBox.warning(
+                self.parentWidget(), "Password not changed", self._friendly_error(exc)
+            )
 
     @staticmethod
     def _friendly_error(exc: Exception) -> str:
