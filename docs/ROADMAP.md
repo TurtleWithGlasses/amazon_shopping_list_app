@@ -647,14 +647,21 @@ edit / move) clears the cache.
 - Closing the sign-in window while it is signing in cancels it: nothing is remembered.
   Closing Settings or the reset window doesn't stop a change that was already sent; the
   result is still shown.
-- *Still on the GUI thread:* the automatic sign-in at launch and the sign-out after
-  Log out, which run while no window is open.
 
 **v0.21.11:** the Telegram **Send test** button no longer blocks the window.
 - It runs on a second background thread (`web` in
   [ui/db_worker.py](../ui/db_worker.py)), so saves don't wait while Telegram is slow to
   answer (up to 10 s). The button shows "Sending…" meanwhile, and the result is shown
   even if Settings was closed.
+
+**v0.21.12:** the automatic sign-in at launch runs in the background.
+- [core/cloud/auto_login.py](../core/cloud/auto_login.py) runs on the `db` thread. If it
+  takes more than a second (e.g. no network yet after a restart), the sign-in window
+  appears with "Signing you in…"; before, nothing was on screen. Closing it cancels.
+- If it fails, the window says why: the saved sign-in expired, or there's no connection
+  (the saved token is kept for the next launch).
+- Starting the app a second time brings up the sign-in window if it is open.
+- *Still on the GUI thread:* the sign-out after Log out, while no window is open.
 
 ---
 

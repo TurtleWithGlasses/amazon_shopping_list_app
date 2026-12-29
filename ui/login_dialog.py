@@ -1,5 +1,7 @@
 """Login / register dialog backed by Supabase Auth."""
-from PySide6.QtCore import Qt
+import threading
+
+from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -12,8 +14,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.cloud import auth, session_store
+from core.cloud import auth, auto_login, session_store
 from ui.db_worker import db
+
+# Automatic sign-in usually takes less than this; the window appears only if it doesn't.
+SHOW_AFTER_MS = 1000
 
 
 class LoginDialog(QDialog):
@@ -72,6 +77,46 @@ class LoginDialog(QDialog):
 
         self.password_edit.returnPressed.connect(self._login)
         self._busy = False
+
+    # --- automatic sign-in at launch ----------------------------------------
+
+    def exec_saved(self, token: str) -> int:
+        """Like exec(), but first sign in with the saved token. The window is shown
+        only if that takes a while or fails."""
+        cancel = threading.Event()
+        loop = QEventLoop()
+        outcome = []
+
+        def restored(result: str) -> None:
+            if cancel.is_set():
+                return  # closed meanwhile: stay signed out
+            outcome.append(result)
+            if result == auto_login.OK:
+                self.accept()
+                return
+            self._set_busy(False, {
+                auto_login.EXPIRED: "Your saved sign-in has expired. Please log in again.",
+            }.get(result, "Couldn't sign you in automatically. Check your internet "
+                          "connection, then log in."))
+            self.remember_checkbox.setChecked(True)
+            loop.quit()
+
+        def finished(_result: int) -> None:
+            if not outcome:
+                cancel.set()
+            loop.quit()
+
+        self.finished.connect(finished)
+        self._set_busy(True, "Signing you in…")
+        db.run(lambda: auto_login.restore(token, cancel), restored,
+               lambda _exc: restored(auto_login.OFFLINE), owner=self)
+        QTimer.singleShot(SHOW_AFTER_MS, loop.quit)
+        loop.exec()
+        if cancel.is_set() or outcome == [auto_login.OK]:
+            return self.result()
+        return self.exec()
+
+    # --- log in / register ----------------------------------------------------
 
     def _credentials(self):
         return self.email_edit.text().strip(), self.password_edit.text()

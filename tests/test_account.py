@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
 
-from core.cloud import auth, session_store
+from core.cloud import auth, auto_login, session_store
 from ui.db_worker import db, web
 from ui.login_dialog import LoginDialog
 from ui.reset_password_dialog import ResetPasswordDialog
@@ -290,3 +290,102 @@ def test_telegram_result_is_dropped_after_logout(settings, boxes, monkeypatch):
     web.run(lambda: 1, delivered.append)
     wait_for(lambda: delivered)
     assert not boxes
+
+
+@pytest.fixture
+def auto(app, saved, monkeypatch):
+    """A login dialog plus a script of answers for restore_session (None = success)."""
+    state = SimpleNamespace(answers=[], calls=[], delay=0.0, shown=[], threads=set())
+
+    def restore_session(token):
+        state.calls.append(token)
+        state.threads.add(threading.current_thread().name)
+        time.sleep(state.delay)
+        answer = state.answers.pop(0) if state.answers else None
+        if answer:
+            raise answer
+
+    monkeypatch.setattr(auth, "restore_session", restore_session)
+    monkeypatch.setattr(auth, "current_refresh_token", lambda: "rotated")
+    monkeypatch.setattr(auth, "current_email", lambda: "a@example.com")
+    monkeypatch.setattr(auto_login, "RETRY_DELAY", 0.05)
+    monkeypatch.setattr("ui.login_dialog.SHOW_AFTER_MS", 200)
+
+    class Dialog(LoginDialog):
+        def showEvent(self, event):
+            state.shown.append(self.status.text())
+            super().showEvent(event)
+
+    state.dialog = Dialog()
+    yield state
+    state.dialog.close()
+    db.flush()
+
+
+def when(condition, action):
+    """Run `action` from the event loop once `condition()` is true."""
+    from PySide6.QtCore import QTimer
+    timer = QTimer()
+
+    def check():
+        if condition():
+            timer.stop()
+            action()
+    timer.timeout.connect(check)
+    timer.start(5)
+    return timer
+
+
+ROTATED = [("rotated", "a@example.com")]
+
+
+def test_quick_automatic_sign_in_shows_no_window(auto, saved):
+    assert auto.dialog.exec_saved("old") == QDialog.DialogCode.Accepted
+    assert auto.shown == [] and auto.calls == ["old"] and saved == ROTATED
+    assert auto.threads == {"db-worker"}
+
+
+def test_slow_automatic_sign_in_shows_progress(auto, saved):
+    auto.delay = 0.5
+    assert auto.dialog.exec_saved("old") == QDialog.DialogCode.Accepted
+    assert auto.shown == ["Signing you in…"] and saved == ROTATED
+
+
+def test_automatic_sign_in_retries_without_connection(auto, saved):
+    auto.answers = [ConnectionError("no network")] * 3
+    assert auto.dialog.exec_saved("old") == QDialog.DialogCode.Accepted
+    assert len(auto.calls) == 4 and saved == ROTATED
+
+
+@pytest.mark.parametrize("answers, text, calls, stored", [
+    ([RuntimeError("Invalid Refresh Token: Already Used")], "expired", 1, ["cleared"]),
+    ([ConnectionError("no network")] * 4, "internet connection", 4, []),
+])
+def test_failed_automatic_sign_in_leaves_a_working_form(auto, saved, answers, text,
+                                                        calls, stored):
+    auto.answers = answers
+    dialog = auto.dialog
+    timer = when(lambda: dialog.isVisible() and dialog.login_button.isEnabled(), dialog.reject)
+    assert dialog.exec_saved("old") == QDialog.DialogCode.Rejected
+    assert text in auto.shown[0]
+    assert len(auto.calls) == calls and saved == stored
+    assert not timer.isActive()
+
+
+def test_closing_during_automatic_sign_in_keeps_the_new_token(auto, saved):
+    auto.delay = 0.5
+    timer = when(auto.dialog.isVisible, auto.dialog.reject)
+    assert auto.dialog.exec_saved("old") == QDialog.DialogCode.Rejected
+    assert db.flush(5)
+    assert saved == ROTATED  # the old token is used up; losing this would log them out
+    assert not timer.isActive()
+
+
+def test_closing_stops_the_retries(auto, saved, monkeypatch):
+    monkeypatch.setattr(auto_login, "RETRY_DELAY", 30)
+    auto.answers = [ConnectionError("no network")] * 4
+    timer = when(auto.dialog.isVisible, auto.dialog.reject)
+    assert auto.dialog.exec_saved("old") == QDialog.DialogCode.Rejected
+    assert db.flush(2)
+    assert len(auto.calls) == 1 and saved == []
+    assert not timer.isActive()
