@@ -4,7 +4,7 @@
 ; Output: installer\Output\PriceTracker-Setup.exe
 
 #define AppName "Price Tracker"
-#define AppVersion "0.21.16"
+#define AppVersion "0.21.17"
 #define AppExe "PriceTracker.exe"
 
 [Setup]
@@ -34,6 +34,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
+
+[InstallDelete]
+; An update must not leave the previous version's libraries behind: a leftover folder of
+; a library that is no longer bundled can stop the app from starting (v0.21.16). Only
+; program files live here; user data is in %LOCALAPPDATA%\PriceTracker.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 ; Bundles the entire one-folder PyInstaller build.

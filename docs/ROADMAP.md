@@ -694,6 +694,14 @@ edit / move) clears the cache.
 and the unused `services/refresh.py`. The desktop app never imported them, so nothing
 changes for users. They stay in the git history.
 
+**v0.21.17:** fixed v0.21.16 not starting after an update ("module 'pyarrow' has no
+attribute '__version__'").
+- v0.21.16 no longer bundles `pyarrow`, but the installer left the old version's
+  `pyarrow` folder in place, and pandas tried to use it. The installer now deletes the
+  old `_internal` folder first (`[InstallDelete]`). User data is stored elsewhere.
+- *When removing a library:* test the installer as an update over the previous version,
+  not only the fresh build.
+
 ---
 
 ## Upcoming
