@@ -690,6 +690,10 @@ edit / move) clears the cache.
 - **Tests:** price parsing, all store adapters (small made-up pages), stock text, the
   notification log and the database upgrade.
 
+**v0.21.16:** removed the old Streamlit version (`app.py`, `scraper.py`, `storage.py`)
+and the unused `services/refresh.py`. The desktop app never imported them, so nothing
+changes for users. They stay in the git history.
+
 ---
 
 ## Upcoming

@@ -1,4 +1,4 @@
-"""Persistence operations — the DB-backed replacement for the old storage.py.
+"""Persistence operations on the local SQLite database.
 
 The UI and the background scheduler call these functions; they never touch the
 ORM session directly.

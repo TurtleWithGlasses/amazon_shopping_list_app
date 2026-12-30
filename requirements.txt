@@ -1,13 +1,13 @@
 # ===== Price Tracker — Desktop App (runtime dependencies) =====
 # Build-time tools live in requirements-dev.txt.
 
-# --- Scraping (reused from the current app) ---
+# --- Scraping ---
 selenium>=4.20.0          # headless browser for JS-rendered price/stock
 beautifulsoup4>=4.12.0    # HTML parsing
 lxml>=5.2.0               # fast parser backend for BeautifulSoup
 requests>=2.31.0          # lightweight fetch / fallback when Chrome is unavailable
 
-# --- Desktop UI (replaces Streamlit) ---
+# --- Desktop UI ---
 PySide6>=6.7.0            # native Qt desktop GUI
 pyqtgraph>=0.13.0         # fast, interactive price-history charts
 

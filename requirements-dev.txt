@@ -3,3 +3,4 @@
 
 pyinstaller>=6.0          # bundle the app into a standalone Windows .exe
 pytest>=8.0               # run the tests:  python -m pytest
+pillow>=10.0              # logo scripts in scripts/

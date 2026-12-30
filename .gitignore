@@ -2,7 +2,6 @@ venv/
 __pycache__/
 *.pyc
 .qodo/
-products.json
 .env
 
 # Build artifacts (PyInstaller / installer)
@@ -14,9 +13,6 @@ installer/Output/
 *.db
 *.sqlite
 *.sqlite3
-
-# Streamlit (legacy) secrets
-.streamlit/secrets.toml
 
 # IDE
 .vscode/
